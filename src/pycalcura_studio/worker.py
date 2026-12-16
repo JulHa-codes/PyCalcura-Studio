@@ -906,8 +906,9 @@ def serve(port):
         raise ValueError("PYCALCURA_STUDIO_TOKEN is required to start the desktop worker")
     if not 1 <= port <= 65535:
         raise ValueError("Port must be between 1 and 65535")
-    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    # The output pipes carry UTF-8 text with "\n" line ends on every platform (no "\r\n" translation on Windows).
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
     with socket.create_connection(("127.0.0.1", port)) as connection, connection.makefile("rwb") as stream:
         _write(stream, {"v": PROTOCOL_VERSION, "token": token})
         requests = _RequestReader(stream)

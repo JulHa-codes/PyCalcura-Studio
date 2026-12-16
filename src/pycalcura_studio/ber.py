@@ -1,11 +1,46 @@
 """Theoretical bit and symbol error probabilities over AWGN channels."""
 
+import sys
 from functools import lru_cache
 from math import isqrt, log, pi
 
 import numpy as np
 
 from .catalog import _integer
+
+
+# 1074*ln(2) split so that x + _LOG_STEP_HI is exact for x near -744 (Sterbenz).
+_LOG_STEP_HI = 744.4400719213812
+_LOG_STEP_LO = 4.422444340918698e-14
+# Below this argument exp(x) is under about 4e6 subnormal steps; the scaled
+# evaluation then rounds correctly, and the Windows C runtime may not.
+_DEEP_SUBNORMAL_LOG = -730.0
+
+
+def _exp(x):
+    """np.exp with correctly rounded deep subnormal results.
+
+    The Universal C Runtime on Windows evaluates exp to within one unit in
+    the last place, which below about 1e-321 is a whole subnormal step and can
+    round a surviving tail to zero. There exp(x) is evaluated as a count of
+    subnormal steps, exp(x + 1074*ln 2), rounded to an integer and scaled
+    exactly. Other platforms keep their C library's result.
+    """
+    result = np.exp(x)
+    if sys.platform != "win32":
+        return result
+    x = np.asarray(x, dtype=np.float64)
+    deep = (x < _DEEP_SUBNORMAL_LOG) & (x > -746.0)
+    if not deep.any():
+        return result
+    shifted = x[deep] + _LOG_STEP_HI
+    high = shifted + _LOG_STEP_LO
+    low = (shifted - high) + _LOG_STEP_LO
+    steps = np.rint(np.exp(high) * (1.0 + low))
+    if np.ndim(result) == 0:
+        return np.float64(np.ldexp(steps[0], -1074))
+    result[deep] = np.ldexp(steps, -1074)
+    return result
 
 
 # Coefficients of Q(multiplier * distance) beyond the first term in
@@ -88,7 +123,7 @@ def _check_scheme(modtype, order_or_precoding, options):
 def _two_axis_ser(log_axis_ser, axis_ser):
     # Either independent axis may be in error. Evaluate S * (2 - S) in log
     # space so the doubled tail can survive subnormal rounding.
-    return np.exp(log_axis_ser + np.log(2.0 - axis_ser))
+    return _exp(log_axis_ser + np.log(2.0 - axis_ser))
 
 
 def _ber_correction(distance, coefficients):
@@ -109,11 +144,11 @@ def _pam_error_rates(ratio, order, outputs, *, square_qam=False):
     distance = np.sqrt((6 * bits_per_symbol / (order**2 - 1)) * ratio)
     log_q = log_ndtr(-distance)
     ber_scale = 2 / (order * bits_per_symbol)
-    ber = np.exp(log_q + log(ber_scale * (order - 1)))
+    ber = _exp(log_q + log(ber_scale * (order - 1)))
     ber += ber_scale * _ber_correction(distance, _PAM_BER_CORRECTIONS[order])
     if outputs == 2:
         log_ser = log_q + log(2 * (order - 1) / order)
-        ser = np.exp(log_ser)
+        ser = _exp(log_ser)
         if square_qam:
             ser = _two_axis_ser(log_ser, ser)
         return ber, ser
@@ -137,13 +172,13 @@ def _rectangular_qam_error_rates(ratio, order, outputs):
     for axis in (short_axis, long_axis):
         for multiplier, weight in _PAM_BER_CORRECTIONS[axis]:
             coefficients[multiplier] = coefficients.get(multiplier, 0.0) + weight / axis
-    ber = np.exp(log_q + log((short_scale + long_scale) / bits_per_symbol))
+    ber = _exp(log_q + log((short_scale + long_scale) / bits_per_symbol))
     ber += (2 / bits_per_symbol) * _ber_correction(distance, coefficients.items())
 
     if outputs == 2:
         # The union of independent axis errors is (a + b)Q - a*b*Q².
         # Combine the leading terms before rounding a subnormal Q value.
-        ser = np.exp(log_q + np.log(short_scale + long_scale - short_scale * long_scale * np.exp(log_q)))
+        ser = _exp(log_q + np.log(short_scale + long_scale - short_scale * long_scale * np.exp(log_q)))
         return ber, ser
     return ber
 
@@ -205,10 +240,10 @@ def _dpsk_error_rates(ratio, order, outputs):
             correction = integrands[:, ser_nodes:].sum(axis=-1)
             log_scale = -decay * batch
             zero_energy = batch == 0
-            bit_rates = np.exp(log_scale + np.log((near + correction) / bits_per_symbol))
+            bit_rates = _exp(log_scale + np.log((near + correction) / bits_per_symbol))
             ber[block] = np.where(zero_energy, 0.5, np.minimum(0.5, bit_rates))
             if ser is not None:
-                symbol_rates = np.exp(log_scale + np.log(near))
+                symbol_rates = _exp(log_scale + np.log(near))
                 ser[block] = np.where(zero_energy, random_ser, np.minimum(random_ser, symbol_rates))
 
     shape = np.shape(ratio)
@@ -257,21 +292,21 @@ def berawgn(ebno, modtype, order_or_precoding, *options, nargout=1):
             # Square QAM has two PAM axes with equal energy and bit counts.
             return _pam_error_rates(ratio, isqrt(order), outputs, square_qam=True)
         if modtype == "fsk":
-            ber = np.exp(-0.5 * ratio - log(2))
+            ber = _exp(-0.5 * ratio - log(2))
         elif modtype == "dpsk":
             if order != 2:
                 return _dpsk_error_rates(ratio, order, outputs)
-            ber = np.exp(-ratio - log(2))
+            ber = _exp(-ratio - log(2))
         else:
             from scipy.special import log_ndtr
 
             log_ber = log_ndtr(-np.sqrt(2.0 * ratio))
-            ber = np.exp(log_ber)
+            ber = _exp(log_ber)
             if differential:
                 # A decoded bit is wrong if exactly one of two successive
                 # decisions is wrong. Keep its log probability for the SER.
                 log_ber = log_ber + log(2) + np.log1p(-ber)
-                ber = np.exp(log_ber)
+                ber = _exp(log_ber)
             if order == 4 and outputs == 2:
                 return ber, _two_axis_ser(log_ber, ber)
 

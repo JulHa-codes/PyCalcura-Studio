@@ -219,7 +219,7 @@ def _permutation(generator, n, k):
     swaps = {}
     result = np.empty(k, dtype=np.int64)
     for i in range(k):
-        j = generator.randint(i, n)
+        j = generator.randint(i, n, dtype=np.int64)  # C long is 32-bit on Windows
         result[i] = swaps.get(j, j) + 1
         left = swaps.pop(i, i)
         if j != i:

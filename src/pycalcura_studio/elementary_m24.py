@@ -317,6 +317,8 @@ def log2(x, *, nargout=1):
         raise ValueError("log2 supports one or two outputs")
     values = _real(x)
     fraction, exponent = np.frexp(values)
+    # C leaves the exponent of Inf and NaN unspecified; the Windows C runtime returns -1. Report 0 everywhere.
+    exponent = np.where(np.isfinite(values), exponent, 0)
     return fraction, exponent.astype(values.dtype)[()]
 
 

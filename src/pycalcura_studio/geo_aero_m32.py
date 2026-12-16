@@ -412,8 +412,9 @@ def _angle_deg(y, x):
 
 
 def _between(u, v, sign_vector):
-    cosine = np.clip(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v)), -1, 1)
-    angle = np.rad2deg(np.arccos(cosine))
+    # atan2 of |u x v| and u . v stays accurate near 0 and 180 degrees, where arccos of a cosine one
+    # rounding step from +-1 would give an error of about 1e-6 degrees that depends on the platform's BLAS.
+    angle = np.rad2deg(np.arctan2(np.linalg.norm(np.cross(u, v)), np.dot(u, v)))
     return angle if sign_vector >= 0 else 360.0 - angle
 
 

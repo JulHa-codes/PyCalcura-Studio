@@ -55,6 +55,15 @@ def _parser():
     return parser
 
 
+def _error_message(error):
+    """Text of an error for stderr. An OSError names its file verbatim: Python's own text quotes the path with
+    repr, which doubles every backslash of a Windows path."""
+    if isinstance(error, OSError) and isinstance(error.filename, str) and error.filename2 is None:
+        code = f"[WinError {error.winerror}]" if getattr(error, "winerror", None) else f"[Errno {error.errno}]"
+        return f"{code} {error.strerror}: '{error.filename}'"
+    return str(error)
+
+
 def _write_output(text, path):
     if path is None:
         sys.stdout.write(text)
@@ -74,7 +83,7 @@ def _import_m_script(arguments):
         print(f"{arguments.file}: cannot translate UTF-8 text: {error}", file=sys.stderr)
         return 1
     except (MScriptImportError, OSError) as error:
-        print(error, file=sys.stderr)
+        print(_error_message(error), file=sys.stderr)
         return 1
     return 0
 
@@ -249,7 +258,7 @@ def _model(arguments):
 
             _write_output(generate_c(plan), arguments.output)
     except (ValueError, OSError) as error:
-        print(error, file=sys.stderr)
+        print(_error_message(error), file=sys.stderr)
         return 1
     return 0
 
@@ -302,6 +311,12 @@ def about_text():
 
 
 def main(argv=None):
+    if sys.platform == "win32":
+        # Pipes on Windows default to the ANSI code page; the CLI writes UTF-8 everywhere, as on macOS.
+        # (A console keeps working: Python writes to it through the wide-character API.)
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
     arguments = _parser().parse_args(argv)
     try:
         if arguments.command == "worker":

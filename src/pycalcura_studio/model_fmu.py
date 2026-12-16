@@ -25,8 +25,10 @@ Import (block type ``FMU``)
 from __future__ import annotations
 
 import ctypes
+import functools
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -70,13 +72,92 @@ def _sandboxed() -> bool:
 def _compiler() -> str | None:
     if _sandboxed():
         return None
+    if sys.platform == "win32":
+        found = _windows_compiler()
+        return found[0] if found else None
     return shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+
+
+def _msvc_architecture() -> str:
+    """vcvarsall.bat target matching this Python, so the DLL can be loaded into it."""
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        return "arm64"
+    return "x64" if sys.maxsize > 2**32 else "x86"
+
+
+@functools.lru_cache(maxsize=1)
+def _msvc_environment() -> dict[str, str] | None:
+    """Environment of a Visual Studio developer prompt, found with vswhere (None without the C++ build tools)."""
+    root = os.environ.get("ProgramFiles(x86)") or os.environ.get("ProgramFiles")
+    if not root:
+        return None
+    vswhere = Path(root) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.is_file():
+        return None
+    try:
+        found = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires",
+                                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath",
+                                "-utf8"], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    installs = [line.strip() for line in found.stdout.splitlines() if line.strip()]
+    if not installs:
+        return None
+    vcvars = Path(installs[0]) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+    if not vcvars.is_file():
+        return None
+    try:
+        # cmd /s strips the outer quotes and keeps the quoted batch path, which may contain spaces; /u makes `set`
+        # write UTF-16, so non-ASCII folder names in the environment survive.
+        result = subprocess.run(f'cmd.exe /d /u /s /c ""{vcvars}" {_msvc_architecture()} >nul 2>&1 && set"',
+                                capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    lines = result.stdout.decode("utf-16-le", "replace").splitlines()
+    environment = dict(line.split("=", 1) for line in lines if "=" in line[1:])
+    return environment if "INCLUDE" in {key.upper() for key in environment} else None
+
+
+def _windows_compiler() -> tuple[str, dict[str, str] | None] | None:
+    """C compiler on Windows: gcc or clang on PATH, cl of an active developer prompt, else cl found with vswhere."""
+    found = shutil.which("gcc") or shutil.which("clang")
+    if found:
+        return found, None
+    if shutil.which("cl") and os.environ.get("INCLUDE"):
+        return shutil.which("cl"), None
+    environment = _msvc_environment()
+    if environment is None:
+        return None
+    path = next((value for key, value in environment.items() if key.upper() == "PATH"), "")
+    cl = shutil.which("cl", path=path)
+    return (cl, environment) if cl else None
+
+
+def _compile_msvc(compiler: str, environment: dict[str, str] | None, source: Path, target: Path,
+                  include: Path) -> str:
+    """Build `target` with cl; returns the compiler messages on failure and an empty string on success."""
+    with tempfile.TemporaryDirectory() as temporary:
+        output = Path(temporary) / target.name
+        # cl writes .obj, .lib and .exp files next to its outputs: build in a scratch folder, keep only the DLL.
+        command = [compiler, "/nologo", "/std:c11", "/O2", "/fp:precise", "/utf-8", "/LD", f"/I{include}",
+                   str(source), f"/Fe{output}", f"/Fo{Path(temporary)}\\", "/link", "/NOLOGO"]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="oem", errors="replace",
+                                timeout=300, cwd=temporary, env=environment)
+        if result.returncode != 0 or not output.is_file():
+            return (result.stdout + result.stderr) or f"cl exited with status {result.returncode}"
+        shutil.move(str(output), str(target))
+    return ""
 
 
 def _compile_shared(source: Path, target: Path, include: Path) -> None:
     if _sandboxed():
         raise ModelError("Exporting an FMU binary needs a C compiler, which the App Sandbox does not allow. "
                          "Export the C source instead, or use the notarized PyCalcura Studio build from the project website.")
+    if sys.platform == "win32":
+        _compile_shared_windows(source, target, include)
+        return
     compiler = _compiler()
     if compiler is None:
         raise ModelError("No C compiler (cc, clang or gcc) found to build the FMU binary")
@@ -97,6 +178,24 @@ def _compile_shared(source: Path, target: Path, include: Path) -> None:
     if "App Sandbox" in error:
         raise ModelError("Exporting an FMU binary needs a C compiler, which the App Sandbox does not allow.")
     raise ModelError(f"Compiling the FMU binary failed:\n{error.strip()[:4000]}")
+
+
+def _compile_shared_windows(source: Path, target: Path, include: Path) -> None:
+    found = _windows_compiler()
+    if found is None:
+        raise ModelError("No C compiler (gcc, clang or the Visual Studio C++ build tools) found to build the FMU binary")
+    compiler, environment = found
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if Path(compiler).stem.lower() == "cl":
+        error = _compile_msvc(compiler, environment, source, target, include)
+    else:
+        # MinGW gcc and clang: DLL exports come from __declspec(dllexport); -fPIC and -lm do not apply to PE
+        # targets (clang for the MSVC target rejects -fPIC and has no libm).
+        result = subprocess.run([compiler, "-std=c11", "-O2", "-shared", f"-I{include}", str(source),
+                                 "-o", str(target)], capture_output=True, text=True, errors="replace", timeout=300)
+        error = "" if result.returncode == 0 else result.stderr
+    if error:
+        raise ModelError(f"Compiling the FMU binary failed:\n{error.strip()[:4000]}")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -680,7 +779,9 @@ def _library(info: FmuInfo) -> tuple[ctypes.CDLL, Path]:
                 else:
                     source = folder / "built" / "all_sources.c"
                     source.parent.mkdir(parents=True, exist_ok=True)
-                    source.write_text("".join(f'#include "{path}"\n' for path in listed), encoding="utf-8")
+                    # Forward slashes: a backslash in an #include name is not portable across compilers.
+                    source.write_text("".join(f'#include "{path.as_posix()}"\n' for path in listed),
+                                      encoding="utf-8")
                 del wrapper
                 _compile_shared(source, built, folder / "sources")
             binary = built
