@@ -1,0 +1,2 @@
+# License texts are compared byte for byte with the files of each build: never convert their line endings.
+third-party/** -text

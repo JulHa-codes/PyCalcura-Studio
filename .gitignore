@@ -8,3 +8,8 @@ dist/
 __pycache__/
 *.py[cod]
 *.pkworkspace
+# Windows app (build output of the private Visual Studio project)
+bin/
+obj/
+.vs/
+*.user

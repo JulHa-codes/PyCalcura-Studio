@@ -1,0 +1,277 @@
+<Window
+    x:Class="PyCalcuraStudio.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:PyCalcuraStudio"
+    Title="PyCalcura Studio">
+
+    <Grid x:Name="Root" Background="{ThemeResource StudioCanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="28" />
+        </Grid.RowDefinitions>
+
+        <MenuBar x:Name="Menu" Grid.Row="0" />
+
+        <!-- Toolbar: file commands, run commands, tools. Step, Continue and Stop sit in the debug bar. -->
+        <CommandBar x:Name="Toolbar" Grid.Row="1" DefaultLabelPosition="Right" HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Left" IsDynamicOverflowEnabled="True" Background="Transparent">
+            <AppBarToggleButton x:Name="NavigatorButton" Label="Navigator" IsChecked="True" Click="ToggleNavigator_Click"
+                                ToolTipService.ToolTip="Show or hide the navigator (Ctrl+Shift+1)">
+                <AppBarToggleButton.Icon><FontIcon Glyph="&#xE700;" /></AppBarToggleButton.Icon>
+            </AppBarToggleButton>
+            <AppBarButton Label="New" Click="NewFile_Click" ToolTipService.ToolTip="New Python script (Ctrl+N)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE70B;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton Label="Open" Click="ChooseScript_Click" ToolTipService.ToolTip="Open a Python script (Ctrl+O)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE8E5;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="SaveButton" Label="Save" Click="SaveScript_Click" ToolTipService.ToolTip="Save the current script (Ctrl+S)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE74E;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarSeparator />
+            <AppBarButton x:Name="RunButton" Label="Run" Click="RunScript_Click" ToolTipService.ToolTip="Run the current script (Ctrl+R, F5)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE768;" Foreground="{ThemeResource StudioAccentBrush}" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="RunCellButton" Label="Run Cell" Click="RunSection_Click" ToolTipService.ToolTip="Run the # %% cell at the cursor (Ctrl+Enter)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE893;" Foreground="{ThemeResource StudioAccentBrush}" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="DebugButton" Label="Debug" Click="DebugScript_Click" ToolTipService.ToolTip="Debug from the first executable line (Ctrl+Shift+R)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xEBE8;" Foreground="{ThemeResource StudioAmberBrush}" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="BreakpointButton" Label="Breakpoint" Click="ToggleBreakpoint_Click" ToolTipService.ToolTip="Toggle a breakpoint on the current line (F9)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xEA3B;" Foreground="{ThemeResource StudioDangerBrush}" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarSeparator />
+            <AppBarButton x:Name="ImportButton" Label="Import" Click="ChooseImportFile_Click" ToolTipService.ToolTip="Import data from CSV, text or Excel files (Ctrl+Shift+I)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE8B5;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="PathsButton" Label="Search Paths" Click="EditSearchPaths_Click" ToolTipService.ToolTip="Edit the search path">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE8B7;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="HelpButton" Label="Help" Click="ShowHelp_Click" ToolTipService.ToolTip="Function reference (F1)">
+                <AppBarButton.Icon><FontIcon Glyph="&#xE82D;" /></AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarToggleButton x:Name="InspectorButton" Label="Variables" IsChecked="True" Click="ToggleInspector_Click"
+                                ToolTipService.ToolTip="Show or hide the variables inspector (Ctrl+Shift+2)">
+                <AppBarToggleButton.Icon><FontIcon Glyph="&#xE8A1;" /></AppBarToggleButton.Icon>
+            </AppBarToggleButton>
+        </CommandBar>
+
+        <Grid x:Name="Panes" Grid.Row="2" Padding="6,0,6,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="NavigatorColumn" Width="220" MinWidth="0" MaxWidth="420" />
+                <ColumnDefinition x:Name="NavigatorSplitColumn" Width="6" />
+                <ColumnDefinition Width="*" MinWidth="360" />
+                <ColumnDefinition x:Name="InspectorSplitColumn" Width="6" />
+                <ColumnDefinition x:Name="InspectorColumn" Width="290" MinWidth="0" MaxWidth="520" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Navigator: files and history -->
+            <Border x:Name="NavigatorCard" Grid.Column="0" Style="{StaticResource StudioCardStyle}" Margin="0,6,0,4">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <SelectorBar x:Name="NavigatorSwitch" Grid.Row="0" SelectionChanged="NavigatorSwitch_SelectionChanged"
+                                 AutomationProperties.Name="Navigator">
+                        <SelectorBarItem x:Name="FilesTab" Text="Files" IsSelected="True">
+                            <SelectorBarItem.Icon><FontIcon Glyph="&#xE8B7;" /></SelectorBarItem.Icon>
+                        </SelectorBarItem>
+                        <SelectorBarItem x:Name="HistoryTab" Text="History">
+                            <SelectorBarItem.Icon><FontIcon Glyph="&#xE81C;" /></SelectorBarItem.Icon>
+                        </SelectorBarItem>
+                    </SelectorBar>
+                    <Grid x:Name="FilesPage" Grid.Row="1">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0" Padding="12,2,6,2">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="DirectoryLabel" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource StudioMutedBrush}"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <Button Grid.Column="1" Style="{StaticResource StudioIconButtonStyle}" Click="GoToParent_Click"
+                                    ToolTipService.ToolTip="Parent folder" AutomationProperties.Name="Parent folder">
+                                <FontIcon Glyph="&#xE74A;" FontSize="14" />
+                            </Button>
+                            <Button Grid.Column="2" Style="{StaticResource StudioIconButtonStyle}" Click="ChooseDirectory_Click"
+                                    ToolTipService.ToolTip="Choose active folder" AutomationProperties.Name="Choose active folder">
+                                <FontIcon Glyph="&#xE8DA;" FontSize="14" />
+                            </Button>
+                        </Grid>
+                        <TreeView x:Name="Browser" Grid.Row="1" SelectionMode="Single" CanDragItems="False" CanReorderItems="False"
+                                  AutomationProperties.Name="Project files" Expanding="Browser_Expanding"
+                                  DoubleTapped="Browser_DoubleTapped" KeyDown="Browser_KeyDown">
+                            <TreeView.ItemTemplate>
+                                <DataTemplate>
+                                    <TreeViewItem Content="{Binding Content}" />
+                                </DataTemplate>
+                            </TreeView.ItemTemplate>
+                        </TreeView>
+                    </Grid>
+                    <Grid x:Name="HistoryPage" Grid.Row="1" Visibility="Collapsed">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="Double-click to run again" FontSize="11" Margin="14,4,8,4" Foreground="{ThemeResource StudioMutedBrush}" />
+                        <ListView x:Name="HistoryList" Grid.Row="1" SelectionMode="Single" AutomationProperties.Name="History"
+                                  DoubleTapped="HistoryList_DoubleTapped" KeyDown="HistoryList_KeyDown" />
+                    </Grid>
+                </Grid>
+            </Border>
+            <local:Splitter x:Name="NavigatorSplitter" Grid.Column="1" />
+
+            <!-- Editor and console -->
+            <Grid x:Name="Center" Grid.Column="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition x:Name="EditorRow" Height="2*" MinHeight="160" />
+                    <RowDefinition Height="6" />
+                    <RowDefinition x:Name="ConsoleRow" Height="*" MinHeight="110" />
+                </Grid.RowDefinitions>
+                <Border Grid.Row="0" Style="{StaticResource StudioCardStyle}" Margin="0,6,0,0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <TabView x:Name="Editors" Grid.Row="0" TabWidthMode="SizeToContent" IsAddTabButtonVisible="True"
+                                 AddTabButtonClick="Editors_AddTabButtonClick" TabCloseRequested="Editors_TabCloseRequested"
+                                 SelectionChanged="Editors_SelectionChanged" CanReorderTabs="True" CanDragTabs="False"
+                                 AutomationProperties.Name="Editor tabs" VerticalAlignment="Top" />
+                        <Grid x:Name="DebugBar" Grid.Row="1" Background="{ThemeResource StudioDebugBarBrush}" Padding="10,4,8,4"
+                              Visibility="Collapsed" AutomationProperties.Name="Debugger controls" ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon Glyph="&#xE769;" FontSize="14" Foreground="{ThemeResource StudioAmberBrush}" />
+                            <TextBlock x:Name="DebugLocationLabel" Grid.Column="1" FontSize="12" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <Button x:Name="ContinueDebugButton" Grid.Column="2" Click="DebugContinue_Click" ToolTipService.ToolTip="Continue (F5)">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE768;" FontSize="12" Foreground="{ThemeResource StudioSuccessBrush}" />
+                                    <TextBlock Text="Continue" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="StepOverButton" Grid.Column="3" Click="DebugStepOver_Click" ToolTipService.ToolTip="Step (F10)">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE7EA;" FontSize="12" />
+                                    <TextBlock Text="Step" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="StepInButton" Grid.Column="4" Click="DebugStepIn_Click" ToolTipService.ToolTip="Step In (F11)">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE74B;" FontSize="12" />
+                                    <TextBlock Text="Step In" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="StopDebugButton" Grid.Column="5" Click="DebugStop_Click" ToolTipService.ToolTip="Stop (Shift+F5)">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE71A;" FontSize="12" Foreground="{ThemeResource StudioDangerBrush}" />
+                                    <TextBlock Text="Stop" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <Grid x:Name="EditorHost" Grid.Row="2" />
+                    </Grid>
+                </Border>
+                <local:Splitter x:Name="ConsoleSplitter" Grid.Row="1" Horizontal="True" />
+                <Border Grid.Row="2" Style="{StaticResource StudioCardStyle}" Margin="0,0,0,4">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid Padding="12,6,6,4" Background="{ThemeResource StudioCardHeaderBrush}" CornerRadius="10,10,0,0">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE756;" FontSize="12" Foreground="{ThemeResource StudioAccentBrush}" />
+                                <TextBlock Text="CONSOLE" Style="{StaticResource StudioCaptionStyle}" />
+                            </StackPanel>
+                            <Button HorizontalAlignment="Right" Style="{StaticResource StudioIconButtonStyle}" Click="ClearConsole_Click"
+                                    ToolTipService.ToolTip="Clear console" AutomationProperties.Name="Clear console">
+                                <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                            </Button>
+                        </Grid>
+                        <Grid x:Name="ConsoleHost" Grid.Row="1" Background="{ThemeResource StudioConsoleBrush}" />
+                        <Border Grid.Row="2" Margin="8,6,8,8" Background="{ThemeResource StudioFieldBrush}" CornerRadius="8"
+                                BorderBrush="{ThemeResource StudioAccentSoftBrush}" BorderThickness="1" Padding="10,0,4,0">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="PromptLabel" Text="&gt;&gt;&gt;" FontFamily="{StaticResource StudioMonoFont}" FontWeight="Bold"
+                                           Foreground="{ThemeResource StudioAccentBrush}" VerticalAlignment="Center" />
+                                <TextBox x:Name="Input" Grid.Column="1" PlaceholderText="Run Python …  (↑ ↓ history)" BorderThickness="0"
+                                         Background="Transparent" FontFamily="{StaticResource StudioMonoFont}" AcceptsReturn="False"
+                                         IsSpellCheckEnabled="False" IsTextPredictionEnabled="False" AutomationProperties.Name="Console input"
+                                         PreviewKeyDown="Input_PreviewKeyDown" />
+                                <Button x:Name="SendButton" Grid.Column="2" Style="{StaticResource StudioIconButtonStyle}" Click="SendInput_Click"
+                                        ToolTipService.ToolTip="Execute (Enter)" AutomationProperties.Name="Execute">
+                                    <FontIcon Glyph="&#xE74A;" FontSize="16" Foreground="{ThemeResource StudioAccentBrush}" />
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <local:Splitter x:Name="InspectorSplitter" Grid.Column="3" />
+            <!-- Variables inspector -->
+            <Border x:Name="InspectorCard" Grid.Column="4" Style="{StaticResource StudioCardStyle}" Margin="0,6,0,4">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid Padding="12,8,12,6" Background="{ThemeResource StudioCardHeaderBrush}" CornerRadius="10,10,0,0">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE8A1;" FontSize="12" Foreground="{ThemeResource StudioAccentBrush}" />
+                            <TextBlock Text="VARIABLES" Style="{StaticResource StudioCaptionStyle}" />
+                        </StackPanel>
+                        <TextBlock x:Name="VariableCount" HorizontalAlignment="Right" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{ThemeResource StudioMutedBrush}" />
+                    </Grid>
+                    <ListView x:Name="Workspace" Grid.Row="1" SelectionMode="Single" AutomationProperties.Name="Session variables"
+                              DoubleTapped="Workspace_DoubleTapped" KeyDown="Workspace_KeyDown" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Status bar -->
+        <Grid Grid.Row="3" Padding="12,0,12,0" ColumnSpacing="7">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Ellipse x:Name="StatusDot" Width="8" Height="8" VerticalAlignment="Center" Fill="{ThemeResource StudioAmberBrush}" />
+            <TextBlock x:Name="Status" Grid.Column="1" Text="Starting Python…" FontSize="12" FontWeight="Medium"
+                       Foreground="{ThemeResource StudioMutedBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                       AutomationProperties.Name="Python session status" />
+            <FontIcon Grid.Column="2" Glyph="&#xE8B7;" FontSize="11" Foreground="{ThemeResource StudioMutedBrush}" />
+            <TextBlock x:Name="FolderLabel" Grid.Column="3" FontSize="12" Foreground="{ThemeResource StudioMutedBrush}" MaxWidth="520"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,16,0" />
+            <TextBlock Grid.Column="4" Text="PyCalcura Studio" FontSize="11" FontWeight="Black" Foreground="{ThemeResource StudioAccentBrush}"
+                       VerticalAlignment="Center" />
+        </Grid>
+    </Grid>
+</Window>

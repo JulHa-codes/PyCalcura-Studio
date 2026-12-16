@@ -32,13 +32,15 @@ PyCalcura Studio is licensed under the BSD 3-Clause License (see [`LICENSE`](LIC
 | `src/pycalcura_studio/` | Platform-independent Python core: numerical commands, session, worker, CLI, model engine and MCP server |
 | `examples/` | Example scripts and block models |
 | `macos/` | Native macOS app (Swift/AppKit), Xcode project and build scripts |
+| `windows/` | Native Windows app (C#, WinUI 3) |
 | `third-party/common/` | Notices and license texts of the Python packages, the same on every platform |
 | `third-party/macos/` | Notices and license texts of the macOS runtime and of wheels with macOS-specific native libraries |
+| `third-party/windows/` | Notices and license texts of the Windows runtime, of wheels with Windows-specific native libraries and of the Windows app's .NET components |
 | `pyproject.toml`, `uv.lock` | Package metadata and the locked dependency set |
 
-The Python core is shared by every platform. A platform adds a folder with its
-app next to `macos/` and a folder with its notices next to
-`third-party/macos/`.
+The Python core is shared by every platform. Each platform has a folder with its
+app (`macos/`, `windows/`) and a folder with its notices (`third-party/macos/`,
+`third-party/windows/`).
 
 ## Run from source
 
@@ -79,11 +81,27 @@ page; the app checks for updates with [Sparkle](https://sparkle-project.org)
 and reads its feed from the `appcast.xml` asset of the latest release. The
 Xcode project and the build scripts are not part of this repository.
 
+## Windows app
+
+The C# and XAML sources of the Windows app (WinUI 3, Windows App SDK) are in
+`windows/Sources/PyCalcura-Studio`. The app is self-contained: it brings the .NET
+runtime, the Windows App SDK and its own Python runtime, and needs no
+installation of Python or .NET. Builds are published on the repository's GitHub
+Releases page as an installer (per user, no administrator rights), as a
+portable ZIP and as a headless ZIP with the `pycalcura-studio` command line.
+The app checks for updates with [NetSparkle](https://github.com/NetSparkleUpdater/NetSparkle)
+and reads its feed from the `appcast-windows.xml` asset of the latest release.
+The Windows app currently covers the IDE (editor, console, workspace, plots,
+debugger, help, data and .m import); the block model editor, the GUI builder,
+Optimizer Studio and Network Lab follow. The Visual Studio project, the build
+scripts and the installer script are not part of this repository.
+
 ## Third-party software
 
 The source tree contains no third-party code. Distributions bundle the Python
 runtime and the packages pinned in `uv.lock`; the directly distributed macOS
-app also bundles Sparkle. Their notices and license texts
+app also bundles Sparkle, the Windows app the .NET runtime, the Windows App
+SDK, WinUIEdit (Scintilla) and NetSparkle. Their notices and license texts
 are in [`third-party/`](third-party/), grouped into `common` and one folder per
 platform. [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) explains the
 layout. The build copies the texts into every distribution and stops when an
