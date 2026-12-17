@@ -10,7 +10,7 @@ import traceback
 from contextlib import nullcontext
 from math import isfinite
 
-from .mscript import MScriptFunctionError, MScriptImportError, translate
+from .mscript import MScriptFunctionError, MScriptImportError, file_resolver, translate
 
 
 PROTOCOL_VERSION = 1
@@ -153,7 +153,9 @@ class Worker:
         if not isinstance(source, str) or not isinstance(filename, str):
             raise TypeError(".m source and filename must be text")
         # The check for missing functions uses the commands of this session (also those of open studios).
-        return {"source": translate(source, filename, available=self.session.functions.keys())}
+        # Function files next to the script are translated with it.
+        resolve = file_resolver(filename) if os.path.isabs(filename) else None
+        return {"source": translate(source, filename, available=self.session.functions.keys(), resolve=resolve)}
 
     def execute(self, source, filename):
         self.session.execute(source, filename)

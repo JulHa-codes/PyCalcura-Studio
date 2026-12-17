@@ -22,8 +22,8 @@ PyCalcura Studio is licensed under the BSD 3-Clause License (see [`LICENSE`](LIC
   **Network Lab** for training small neural networks. Both write runnable
   Python scripts.
 - **Data exchange** with CSV and spreadsheet import, Level 5 MAT files and
-  workspace files, plus an importer that turns a subset of `.m` scripts into
-  editable Python.
+  workspace files, plus an importer that turns `.m` scripts and function files
+  (control flow, functions, structs, cells, maps and tables) into editable Python.
 
 ## Repository layout
 
