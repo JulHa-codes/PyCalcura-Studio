@@ -360,7 +360,10 @@ public sealed partial class MainWindow
         var index = Array.IndexOf(arguments, "--smoke-result");
         if (index >= 0 && index + 1 < arguments.Length)
         {
-            try { File.WriteAllText(arguments[index + 1], line + "\n"); } catch (IOException) { }
+            // An unusable path (e.g. unquoted with a space) must not keep the app from exiting.
+            try { File.WriteAllText(arguments[index + 1], line + "\n"); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                          or NotSupportedException) { }
         }
     }
 }
