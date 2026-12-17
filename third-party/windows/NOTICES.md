@@ -55,7 +55,7 @@ folder per NuGet package.
 
 | Component | Version | License | License text |
 | --- | --- | --- | --- |
-| .NET runtime (Microsoft.NETCore.App.Runtime.win-x64) | 9.0.23 | MIT; bundled components under their own licenses | `Third-Party/app/Microsoft.NETCore.App.Runtime.win-x64-9.0.23/` |
+| .NET runtime (Microsoft.NETCore.App.Runtime.win-x64) | 10.0.16 | MIT; bundled components under their own licenses | `Third-Party/app/Microsoft.NETCore.App.Runtime.win-x64-10.0.16/` |
 | Windows App SDK (Base, Foundation, InteractiveExperiences, WinUI) | 2.7.2 | Microsoft Software License Terms (Windows App SDK) | `Third-Party/app/Microsoft.WindowsAppSDK.*-2.7.2/` |
 | WebView2 SDK (dependency of WinUI) | 1.0.3719.77 | BSD 3-Clause-style license of Microsoft | `Third-Party/app/Microsoft.Web.WebView2-1.0.3719.77/` |
 | Windows SDK projection for .NET (Microsoft.Windows.SDK.NET.dll) | 10.0.19041.57 | Microsoft Software License Terms (Windows SDK) | `Third-Party/app/Microsoft.Windows.SDK.NET.Ref-10.0.19041.57/README.txt` |
