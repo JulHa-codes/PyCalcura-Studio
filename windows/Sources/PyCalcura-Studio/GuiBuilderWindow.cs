@@ -657,7 +657,7 @@ public sealed partial class GuiBuilderWindow : Window, IGuiCanvasHost
         }
         syncedText = tab.Text;
         syncedForm = sent;
-        Report(reply.Result);
+        Report(reply.Result, sent.Widgets.Count);
         if (!Form.Same(sent))
         {
             Sync();
@@ -668,13 +668,13 @@ public sealed partial class GuiBuilderWindow : Window, IGuiCanvasHost
         foreach (var action in actions) action();
     }
 
-    private void Report(JsonObject value)
+    private void Report(JsonObject value, int elements)
     {
         var warnings = value.Strings("warnings");
         var orphaned = value.Strings("orphaned");
         if (orphaned.Count > 0) SetStatus($"No longer connected (kept in the script): {string.Join(", ", orphaned)}", StatusKind.Warning);
         else if (warnings.Count > 0) SetStatus(warnings[0], StatusKind.Warning);
-        else SetStatus($"Script updated · {Form.Widgets.Count} element(s)");
+        else SetStatus($"Script updated · {elements} element(s)");
     }
 
     private static string Clean(string message)

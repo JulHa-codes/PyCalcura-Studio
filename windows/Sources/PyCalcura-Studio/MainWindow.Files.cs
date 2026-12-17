@@ -47,7 +47,7 @@ public sealed partial class MainWindow
     {
         var selected = SelectedTab;
         foreach (var tab in tabs) tab.Control.Visibility = tab == selected ? Visibility.Visible : Visibility.Collapsed;
-        selected?.Focus();
+        if (mainWindowActive) selected?.Focus();
     }
 
     private void Editors_SelectionChanged(object sender, SelectionChangedEventArgs e)

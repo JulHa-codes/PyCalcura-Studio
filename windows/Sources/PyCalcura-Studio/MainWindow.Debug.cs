@@ -8,6 +8,8 @@ public sealed partial class MainWindow
 {
     private void RunScript()
     {
+        // The worker process opens the app window of the script: it may take the foreground (Windows blocks that otherwise).
+        WindowSupport.AllowForegroundForAll();
         // GUI scripts always run under the debugger, so breakpoints set later still pause callbacks.
         if (tabs.Any(tab => tab.Breakpoints.Count > 0) || IsGuiScript(SelectedTab?.Text ?? "")) _ = StartDebugging(false);
         else _ = ExecuteSelectedScript();
@@ -203,6 +205,7 @@ public sealed partial class MainWindow
         {
             case "app_running":
                 AppRunning = true;
+                WindowSupport.AllowForegroundForAll();
                 appTitle = message.Str("title") ?? "";
                 SetStatus("App running");
                 AppendOutput($"App window opened{(appTitle.Length == 0 ? "" : ": " + appTitle)}. The console stays usable; "

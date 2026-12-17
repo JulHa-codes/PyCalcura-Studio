@@ -49,13 +49,13 @@ public sealed partial class MainWindow
         networkWindows.RemoveAll(window => window.IsClosed);
         if (path is not null && networkWindows.FirstOrDefault(window => window.Edits(path)) is { } existing)
         {
-            existing.Activate();
+            existing.Front();
             return existing;
         }
         var window = new NetworkWindow(this, path, spec) { Testing = smoke };
         networkWindows.Add(window);
         RegisterStudioWindow(window);
-        window.Activate();
+        window.Front();
         return window;
     }
 

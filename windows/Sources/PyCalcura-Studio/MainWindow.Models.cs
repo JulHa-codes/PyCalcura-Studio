@@ -18,7 +18,7 @@ public sealed partial class MainWindow
             var full = System.IO.Path.GetFullPath(path);
             if (modelWindows.FirstOrDefault(window => string.Equals(window.FilePath, full, StringComparison.OrdinalIgnoreCase)) is { } open)
             {
-                open.Activate();
+                open.Front();
                 return open;
             }
         }
@@ -26,7 +26,7 @@ public sealed partial class MainWindow
         {
             var window = ModelWindow.Open(path, Request, file => OpenModel(file), ModelWindowClosed);
             modelWindows.Add(window);
-            window.Activate();
+            window.Front();
             return window;
         }
         catch (Exception error)
@@ -60,12 +60,12 @@ public sealed partial class MainWindow
             if (existing is not null)
             {
                 existing.Reload(request.Xml, request.Name, full);
-                existing.Activate();
+                existing.Front();
                 return;
             }
             var window = ModelWindow.FromXml(request.Xml, request.Name, full, Request, file => OpenModel(file), ModelWindowClosed);
             modelWindows.Add(window);
-            window.Activate();
+            window.Front();
         }
         catch (Exception error)
         {

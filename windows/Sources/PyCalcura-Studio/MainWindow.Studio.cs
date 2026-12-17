@@ -370,13 +370,13 @@ public sealed partial class MainWindow : IStudioHost
     {
         if (path is not null && optimizerWindows.FirstOrDefault(window => !window.IsClosed && window.Edits(path)) is { } existing)
         {
-            existing.Activate();
+            existing.Front();
             return existing;
         }
         var window = new OptimizerWindow(this, path, spec);
         optimizerWindows.Add(window);
         RegisterStudioWindow(window);
-        window.Activate();
+        window.Front();
         return window;
     }
 

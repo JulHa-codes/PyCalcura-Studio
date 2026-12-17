@@ -28,6 +28,19 @@ public abstract class OptimizerPane : Grid
 
     public abstract void Update(OptimizerPaneState state);
 
+    /// Puts the scrolling content above the diagnostics. The diagnostics sit below the content, so a message that
+    /// appears or disappears never moves the buttons and fields the user is working with.
+    protected void Mount(FrameworkElement scroll)
+    {
+        RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        SetRow(scroll, 0);
+        SetRow(DiagnosticsView, 1);
+        DiagnosticsView.Margin = new Thickness(0, 8, 0, 0);
+        Children.Add(scroll);
+        Children.Add(DiagnosticsView);
+    }
+
     protected void Edit(string action, string? coalescing, Action<OptimizerSpec> change) => OnEdit?.Invoke(action, coalescing, change);
 
     protected void Edit(string action, Action<OptimizerSpec> change) => OnEdit?.Invoke(action, null, change);
@@ -517,14 +530,13 @@ public sealed class OptimizerDataPane : OptimizerPane
                                      StudioUI.Label("Seed", 11.5, foreground: StudioUI.Muted), seed]);
 
         var (scroll, stack) = StudioUI.ScrollingColumn();
-        stack.Children.Add(DiagnosticsView);
         stack.Children.Add(StudioUI.Section("Variables", StudioGlyphs.Table, pickers));
         weightsCard = StudioUI.Section("Weights", StudioGlyphs.Weight, weightsSection);
         stack.Children.Add(weightsCard);
         optionsGrid = StudioUI.Form([("Data source", source), ("Validation", split), ("", splitRow)]);
         stack.Children.Add(StudioUI.Section("Options", StudioGlyphs.Settings, optionsGrid));
         stack.Children.Add(StudioUI.Section("Shapes", StudioGlyphs.Grid, shapes));
-        Children.Add(scroll);
+        Mount(scroll);
     }
 
     public override void Update(OptimizerPaneState state)
@@ -686,11 +698,10 @@ public sealed class OptimizerModelPane : OptimizerPane
         var body = StudioUI.Column([header, sectionNote, expressionBox, codeBox], 10);
         var previewBody = StudioUI.Row([evaluate, preview], 12);
         var (scroll, stack) = StudioUI.ScrollingColumn();
-        stack.Children.Add(DiagnosticsView);
         stack.Children.Add(StudioUI.Section("Function", StudioGlyphs.Function, body));
         stack.Children.Add(StudioUI.Section("Start values", StudioGlyphs.Target, previewBody));
         stack.Children.Add(StudioUI.Section("Available math", StudioGlyphs.Sum, functions));
-        Children.Add(scroll);
+        Mount(scroll);
     }
 
     public override void Update(OptimizerPaneState state)

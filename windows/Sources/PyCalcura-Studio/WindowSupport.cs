@@ -48,6 +48,57 @@ public static partial class WindowSupport
         }
     }
 
+    /// Activates a window and makes sure it really ends up in front: a window opened right after a dialog closed
+    /// otherwise stays behind the main window, because the dialog hands the focus back to its owner afterwards.
+    public static void Front(this Window window)
+    {
+        window.Activate();
+        Raise(window);
+        window.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => Raise(window));
+        // A closing dialog returns the focus to its owner a moment later; raise the window again afterwards.
+        foreach (var delay in new[] { 150, 500 })
+        {
+            if (window.DispatcherQueue?.CreateTimer() is not { } timer) continue;
+            timer.Interval = TimeSpan.FromMilliseconds(delay);
+            timer.IsRepeating = false;
+            timer.Tick += (_, _) => Raise(window);
+            timer.Start();
+        }
+    }
+
+    /// Lets other processes (the Python worker with a script's app window) bring their window to the front.
+    public static void AllowForegroundForAll() => AllowSetForegroundWindow(uint.MaxValue);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AllowSetForegroundWindow(uint processId);
+
+    private static void Raise(Window window)
+    {
+        try
+        {
+            var handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
+            if (IsIconic(handle)) ShowWindow(handle, 9);
+            SetForegroundWindow(handle);
+        }
+        catch (Exception)
+        {
+            // The window was closed in the meantime.
+        }
+    }
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint window);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsIconic(nint window);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(nint window, int command);
+
     /// The system alert sound (NSSound.beep on macOS).
     public static void Beep() => MessageBeep(0xFFFFFFFF);
 

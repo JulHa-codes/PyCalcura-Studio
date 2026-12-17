@@ -892,7 +892,7 @@ public sealed partial class ModelWindow : Window, IModelCanvasHost
         var key = string.Join(".", blockPath);
         if (Charts.TryGetValue(key, out var existing))
         {
-            existing.Activate();
+            existing.Front();
             return existing;
         }
         block.Chart ??= new ChartModel();
@@ -901,7 +901,7 @@ public sealed partial class ModelWindow : Window, IModelCanvasHost
             foreach (var (name, value) in Charts.ToList()) if (value == closedWindow) Charts.Remove(name);
         });
         Charts[key] = controller;
-        controller.Activate();
+        controller.Front();
         return controller;
     }
 

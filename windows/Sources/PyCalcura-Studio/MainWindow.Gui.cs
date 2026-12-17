@@ -58,7 +58,7 @@ public sealed partial class MainWindow : IGuiBuilderHost
     {
         var builder = new GuiBuilderWindow(this, className);
         guiBuilders.Add(builder);
-        builder.Activate();
+        builder.Front();
         return builder;
     }
 
@@ -72,7 +72,7 @@ public sealed partial class MainWindow : IGuiBuilderHost
         }
         if (guiBuilders.FirstOrDefault(builder => builder.Edits(editor)) is { } existing)
         {
-            existing.Activate();
+            existing.Front();
             return;
         }
         if (!IsGuiScript(editor.Text))
@@ -82,7 +82,7 @@ public sealed partial class MainWindow : IGuiBuilderHost
         }
         var opened = new GuiBuilderWindow(this, editor);
         guiBuilders.Add(opened);
-        opened.Activate();
+        opened.Front();
     }
 
     public async Task<Reply> GuiRequest(string method, JsonObject parameters)

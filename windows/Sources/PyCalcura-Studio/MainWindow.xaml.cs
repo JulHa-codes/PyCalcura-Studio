@@ -58,6 +58,9 @@ public sealed partial class MainWindow : Window
 
     public nint Handle => WinRT.Interop.WindowNative.GetWindowHandle(this);
 
+    /// Whether this window is the active one; editors are only focused then, because focusing the native editor window activates this one.
+    private bool mainWindowActive = true;
+
     public MainWindow(string directory, bool smoke, string? smokeScript, string? smokeModel = null,
                       string? smokeTool = null, string? smokeToolFile = null)
     {
@@ -69,6 +72,7 @@ public sealed partial class MainWindow : Window
         ActiveDirectory = directory;
         history = smoke ? [] : [.. Settings.Shared.CommandHistory];
         InitializeComponent();
+        Activated += (_, args) => mainWindowActive = args.WindowActivationState != WindowActivationState.Deactivated;
         Title = "PyCalcura Studio";
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
         Theme.Dark = Root.ActualTheme == ElementTheme.Dark;

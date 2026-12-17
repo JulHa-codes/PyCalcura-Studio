@@ -29,7 +29,7 @@ public sealed class ModelScopeWindow : Window
         view.Time = time;
         view.Series = series;
         view.Redraw();
-        Activate();
+        this.Front();
     }
 }
 

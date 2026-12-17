@@ -127,11 +127,10 @@ public sealed class OptimizerParametersPane : OptimizerPane
         var solverBody = StudioUI.Column([solverForm, optionsTitle, Options, startForm], 10);
 
         var (scroll, stack) = StudioUI.ScrollingColumn();
-        stack.Children.Add(DiagnosticsView);
         stack.Children.Add(StudioUI.Section("Parameters", StudioGlyphs.Sliders, parameterBody, [addParameter, removeParameter]));
         stack.Children.Add(StudioUI.Section("Constraints", StudioGlyphs.List, constraintBody));
         stack.Children.Add(StudioUI.Section("Solver", StudioGlyphs.Settings, solverBody));
-        Children.Add(scroll);
+        Mount(scroll);
     }
 
     public override void Update(OptimizerPaneState state)

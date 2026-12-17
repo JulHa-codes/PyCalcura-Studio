@@ -212,10 +212,11 @@ public sealed partial class ModelCanvas : UserControl
                 points.AddRange([new Point(a.X, middleY), new Point(b.X, middleY)]);
                 break;
             case (true, false):
-                points.Add(new Point(b.X, a.Y));
+                // The corner must lie ahead of the output; otherwise the line would run back through the block.
+                points.Add((b.X - a.X) * exit.Dx < 0 ? new Point(a.X, b.Y) : new Point(b.X, a.Y));
                 break;
             default:
-                points.Add(new Point(a.X, b.Y));
+                points.Add((b.Y - a.Y) * exit.Dy < 0 ? new Point(b.X, a.Y) : new Point(a.X, b.Y));
                 break;
         }
         points.AddRange([b, end]);
