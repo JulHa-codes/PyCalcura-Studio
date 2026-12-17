@@ -1,8 +1,18 @@
-"""Translate a conservative subset of .m scripts to editable PyCalcura Studio Python."""
+"""Translate .m scripts and function files to editable PyCalcura Studio Python.
+
+The importer parses the whole file (statements, control flow, functions, cells, structures and
+indexed assignments) and writes Python that calls the numerical commands directly. Index
+operations, assignments and the arithmetic operators whose meaning differs from Python use the
+``__mscript_*`` helpers of :mod:`pycalcura_studio.mscript_runtime`. Where possible, each statement
+stays on the line of the original source, so that diagnostics and tracebacks point to the same line.
+"""
 
 import keyword
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
+from inspect import Parameter, signature
+from typing import Optional
 
 
 class MScriptImportError(ValueError):
@@ -28,377 +38,2180 @@ class MScriptFunctionError(MScriptImportError):
         super().__init__(filename, line, column, _function_report(functions))
 
 
-_NUMBER = r"(?:[0-9]+(?:\.(?![*/\\^'.])[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-_TOKEN = re.compile(
-    rf"(?P<number>{_NUMBER}(?:[ij](?![A-Za-z0-9_]))?)"
-    r"|(?P<name>[A-Za-z][A-Za-z0-9_]*)"
-    r"|(?P<symbol>\.\.\.|\.[*/\\^']|[+\-*/\\^:;=,()\[\]])"
-)
-_QUOTED = {quote: re.compile(quote + f"(?:[^{quote}]|{quote}{quote})*" + quote)
-           for quote in ("'", '"')}
-_M_KEYWORDS = frozenset("""
-    arguments break case catch classdef continue else elseif end for function global if
+# ======================================================================= tokens
+
+_NUMBER = re.compile(r"(?:0[xX][0-9A-Fa-f]+|(?:[0-9]+(?:\.(?![*/\\^'])[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?)"
+                     r"(?:[ij](?![A-Za-z0-9_]))?")
+_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_OPERATORS = ("==", "~=", "!=", "<=", ">=", "&&", "||", ".*", "./", ".\\", ".^", ".'",
+              "+", "-", "*", "/", "\\", "^", "<", ">", "&", "|", "~", "!", "=", ":", ",", ";",
+              "(", ")", "[", "]", "{", "}", "@", ".", "'")
+_KEYWORDS = frozenset("""
+    break case catch classdef continue else elseif end for function global if
     otherwise parfor persistent return spmd switch try while
 """.split())
-
-# The arities are limited to the documented import subset.
-_CALLS = {
-    "zeros": (1, 2), "ones": (1, 2), "eye": (1, 2), "linspace": (2, 3),
-    "size": (1, 2), "numel": (1, 1), "reshape": (3, 3), "sum": (1, 2),
-    "mean": (1, 2), "sin": (1, 1), "cos": (1, 1), "sqrt": (1, 1), "fft": (1, 3),
-    "logspace": (2, 3), "peaks": (0, 2),
-}
-_EXTENDED_CALLS = {
-    "rng": (0, 2), "rand": (0, None), "randn": (0, None), "randi": (1, None),
-    "randperm": (1, 2), "ifft": (1, 4), "gamma": (1, 1), "gammaln": (1, 1),
-    "psi": (1, 2), "factorial": (1, 1), "gcd": (2, 2), "lcm": (2, 2),
-    "int64": (1, 1), "uint64": (1, 1),
-    "datetime": (0, None), "datenum": (1, 6), "datevec": (1, 3), "datestr": (1, 3),
-    "year": (1, 2), "month": (1, 2), "day": (1, 2), "posixtime": (1, 1),
-    "duration": (1, None), "days": (1, 1), "hours": (1, 1), "minutes": (1, 1),
-    "seconds": (1, 1), "timeofday": (1, 1), "isdatetime": (1, 1), "isduration": (1, 1),
-    "str2double": (1, 1), "strlength": (1, 1), "lower": (1, 1), "upper": (1, 1),
-    "strcmp": (2, 2), "strcmpi": (2, 2), "contains": (2, 2), "startsWith": (2, 2),
-    "endsWith": (2, 2), "string": (1, 1),
-    "graph": (0, None), "digraph": (0, None), "numnodes": (1, 1), "numedges": (1, 1),
-    "expmv": (2, 3), "condest": (1, 2), "sprand": (1, 4), "sprandn": (1, 4),
-    "clip": (3, 3), "cov": (1, 4), "iqr": (1, 2), "mode": (1, 2), "quantile": (2, 3),
-    "bin2dec": (1, 1), "hex2dec": (1, 1), "str2num": (1, 1), "num2str": (1, 2), "int2str": (1, 1),
-    "true": (0, None), "false": (0, None), "Inf": (0, None), "NaN": (0, None), "NaT": (0, None),
-    "plus": (2, 2), "uminus": (1, 1), "uplus": (1, 1), "xor": (2, 2),
-    "isvarname": (1, 1), "isa": (2, 2), "fileparts": (1, 1), "fullfile": (1, None),
-    "isfile": (1, 1), "isfolder": (1, 1), "regexp": (2, None), "regexpi": (2, None),
-    "regexprep": (3, None), "regexptranslate": (2, 2), "sprintf": (1, None), "fprintf": (1, None),
-    "mustBeFinite": (1, 1), "mustBePositive": (1, 1), "mustBeNonempty": (1, 1),
-    "mustBeNonnegative": (1, 1), "mustBeInteger": (1, 1), "mustBeBetween": (3, 4),
-}
-_EXTENDED_STATEMENTS = {
-    "rng", "fprintf", "mustBeFinite", "mustBePositive", "mustBeNonempty",
-    "mustBeNonnegative", "mustBeInteger", "mustBeBetween",
-}
-_STATEMENTS = {
-    "disp": (1, 1), "figure": (0, 1), "plot": (1, None), "title": (1, 1),
-    "xlabel": (1, 1), "ylabel": (1, 1), "hold": (0, 1), "close": (0, 1),
-    "zlabel": (1, 1), "sgtitle": (1, 1), "clf": (0, 1), "grid": (0, 1), "legend": (0, None),
-    "xlim": (0, 1), "ylim": (0, 1), "zlim": (0, 1), "axis": (0, 1),
-    "subplot": (3, 4), "tiledlayout": (2, 2), "nexttile": (0, 1),
-    "scatter": (2, 5), "scatter3": (3, 6), "plot3": (3, 4), "bar": (1, 2), "barh": (1, 2),
-    "histogram": (1, 2), "stairs": (1, 3), "stem": (1, 2), "area": (1, 2), "errorbar": (2, 5),
-    "semilogx": (1, None), "semilogy": (1, None), "loglog": (1, None),
-    "surf": (1, 3), "mesh": (1, 3), "contour": (1, 4), "contourf": (1, 4), "imagesc": (1, 3),
-    "colorbar": (0, 1), "colormap": (0, 1), "view": (0, 2), "xline": (1, 3), "yline": (1, 3),
-    "exportgraphics": (2, 2),
-}
-_TEXT_ARGUMENTS = {
-    "disp": (0,), "title": (0,), "xlabel": (0,), "ylabel": (0,), "hold": (0,), "close": (0,),
-    "sum": (1,), "mean": (1,), "zlabel": (0,), "sgtitle": (0,), "grid": (0,),
-    "axis": (0,), "xlim": (0,), "ylim": (0,), "zlim": (0,), "subplot": (3,),
-    "plot3": (3,), "scatter": (3, 4), "scatter3": (4, 5), "histogram": (1,), "stairs": (1, 2),
-    "errorbar": (4,), "xline": (1, 2), "yline": (1, 2), "colorbar": (0,),
-    "colormap": (0,), "exportgraphics": (1,),
-}
-_TEXT_ONLY = {"title", "xlabel", "ylabel", "zlabel", "sgtitle", "hold", "legend"}
-_PLOT_LINES = {"plot", "semilogx", "semilogy", "loglog"}
-_COMMAND_STATES = {
-    "hold": {"on", "off"}, "grid": {"on", "off", "minor"}, "close": {"all"},
-    "legend": {"show", "off"}, "colorbar": {"on", "off"}, "axis": {
-        "on", "off", "auto", "manual", "equal", "image", "square", "normal", "tight",
-    },
-}
-_BARE_CALLS = {"figure", "clf", "nexttile"} | _COMMAND_STATES.keys()
-_RESERVED_NAMES = _CALLS.keys() | _STATEMENTS.keys()
-_CONSTANTS = {
-    "pi": "3.141592653589793", "eps": "2.220446049250313e-16",
-    "i": "1j", "j": "1j", "inf": "__mscript_float('inf')", "Inf": "__mscript_float('inf')",
-    "nan": "__mscript_float('nan')", "NaN": "__mscript_float('nan')",
-}
-_PRECEDENCE = {
-    ":": 10, "+": 20, "-": 20, "*": 30, "/": 30, "\\": 30,
-    ".*": 30, "./": 30, ".\\": 30, "^": 50, ".^": 50, "'": 50, ".'": 50,
-}
-_BINARY_FUNCTIONS = {
-    "*": "__mscript_mtimes", "/": "__mscript_mrdivide", "\\": "__mscript_mldivide",
-    "./": "__mscript_rdivide", ".\\": "__mscript_ldivide",
-    "^": "__mscript_mpower", ".^": "__mscript_power",
-}
-_POWERS = {"^", ".^"}
-_TRANSPOSES = {"'", ".'"}
+_BLOCK_OPENERS = frozenset(("if", "for", "parfor", "while", "switch", "try", "function", "spmd", "classdef"))
+_VALUE_END = frozenset((")", "]", "}", "'", ".'"))
+_COMMAND_OPERATORS = ("==", "~=", "<=", ">=", "&&", "||", ".*", "./", ".\\", ".^",
+                      "+", "-", "*", "/", "\\", "^", "<", ">", "&", "|", ":", "=")
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Token:
-    kind: str
+    kind: str  # num, name, kw, str, dstr, op, nl, cmd, eof
     text: str
-    start: int
-    end: int
+    line: int
+    col: int  # one-based
+    space: bool = False  # whitespace before the token on the same line
+    value: object = None
+    index_end: bool = False
 
 
-def _tokens(source):
-    tokens = []
-    position = 0
-    while position < len(source):
-        character = source[position]
-        if character in " \t":
-            position += 1
-            continue
-        if character == "%":
-            break
-        if character == "'" and tokens and (
-            tokens[-1].kind in {"name", "number", "text"}
-            or tokens[-1].text in {")", "]", "'", ".'"}
-        ):
-            token = _Token("symbol", character, position, position + 1)
-        elif character in _QUOTED:
-            match = _QUOTED[character].match(source, position)
-            if match:
-                token = _Token("text", match[0], position, match.end())
-            else:
-                token = _Token("invalid", character, position, position + 1)
-        else:
-            match = _TOKEN.match(source, position)
-            if match:
-                token = _Token(match.lastgroup, match[0], position, match.end())
-            else:
-                token = _Token("invalid", character, position, position + 1)
-        tokens.append(token)
-        position = token.end
-    tokens.append(_Token("end", "", position, position))
-    return tokens, source[position:] if position < len(source) else ""
-
-
-def _number(source):
-    # Untyped numeric literals of .m scripts are doubles, even without a decimal point.
-    imaginary = source.endswith(("i", "j"))
-    digits = source[:-1] if imaginary else source
-    if digits.isdecimal():
-        digits += ".0"
-    return digits + "j" if imaginary else digits
-
-
-def _function(name, *arguments):
-    return f"{name}({', '.join(arguments)})"
-
-
-class _Line:
-    def __init__(self, source, filename, line, defined):
-        self.tokens, self.comment = _tokens(source)
+class _Lexer:
+    def __init__(self, source, filename):
         self.filename = filename
-        self.line = line
-        self.defined = defined
+        self.lines = source.split("\n")
+        self.tokens = []
+        self.comments = {}  # line -> (text, standalone)
+        self.variables = _assigned_names_by_text(source)
+
+    def error(self, line, column, message):
+        raise MScriptImportError(self.filename, line, column, message)
+
+    def run(self):
+        stack = []
+        self.opened = []
+        block = 0
+        block_start = 0
+        for number, text in enumerate(self.lines, 1):
+            stripped = text.strip()
+            if stripped in ("%{", "#{"):
+                if not block:
+                    block_start = (number, text.index(stripped) + 1)
+                block += 1
+                self.comments[number] = (stripped[1:], True)
+                continue
+            if block:
+                if stripped in ("%}", "#}"):
+                    block -= 1
+                    self.comments[number] = (stripped[1:], True)
+                else:
+                    self.comments[number] = (text.strip(), True)
+                continue
+            continued = self.line(number, text, stack)
+            if continued:
+                continue
+            if stack and stack[-1] in "[{":
+                self.add("op", ";", number, len(text) + 1, value="row")
+            elif stack:
+                continue  # a line break inside parentheses continues the expression
+            else:
+                self.add("nl", "", number, len(text) + 1)
+        if block:
+            self.error(*block_start, "Block comment is not closed")
+        if stack:
+            self.error(*self.opened[-1], f"Missing closing bracket for {stack[-1]!r}")
+        self.add("eof", "", len(self.lines) + 1, 1)
+        return self.tokens
+
+    def add(self, kind, text, line, col, space=False, value=None, index_end=False):
+        token = _Token(kind, text, line, col, space, value, index_end)
+        self.tokens.append(token)
+        return token
+
+    def _statement_start(self):
+        for token in reversed(self.tokens):
+            if token.kind == "nl":
+                return True
+            if token.kind == "op" and token.text in ",;" and token.value != "row":
+                return True
+            if token.kind == "kw" and token.text in ("else", "try", "otherwise", "end"):
+                return True
+            return False
+        return True
+
+    def line(self, number, text, stack):
+        position = 0
+        space = False
+        first_on_line = True
+        while position < len(text):
+            character = text[position]
+            if character in " \t\f\v\r":
+                position += 1
+                space = True
+                continue
+            column = position + 1
+            if character == "%":
+                comment = text[position + 1:]
+                if comment or first_on_line:
+                    self.comments[number] = (comment, first_on_line)
+                return False
+            if text.startswith("...", position):
+                rest = text[position + 3:].strip()
+                if rest:
+                    self.comments[number] = (rest.lstrip("%").strip() if rest.startswith("%") else rest, False)
+                return True
+            if character == "!" and first_on_line and not stack and not text.startswith("!=", position):
+                self.error(number, column, "Shell commands are outside the supported .m subset")
+            if not stack and self._statement_start():
+                consumed = self.command(number, text, position, space)
+                if consumed is not None:
+                    position = consumed
+                    first_on_line = False
+                    space = False
+                    continue
+            previous = self.tokens[-1] if self.tokens else None
+            same_line = previous is not None and previous.line == number and previous.kind not in ("nl", "eof")
+            if character == "'":
+                transpose = same_line and (
+                    previous.kind in ("name", "num", "str", "dstr") or previous.text in _VALUE_END
+                    or previous.kind == "kw" and previous.index_end
+                ) and not (space and stack and stack[-1] in "[{")
+                if transpose:
+                    self.add("op", "'", number, column, space)
+                    position += 1
+                else:
+                    position = self.string(number, text, position, "'", space)
+                space = False
+                first_on_line = False
+                continue
+            if character == '"':
+                position = self.string(number, text, position, '"', space)
+                space = False
+                first_on_line = False
+                continue
+            match = _NUMBER.match(text, position)
+            if match and (character.isdigit() or character == "." and position + 1 < len(text)
+                          and text[position + 1].isdigit()):
+                self.add("num", match[0], number, column, space)
+                position = match.end()
+            elif (match := _NAME.match(text, position)):
+                word = match[0]
+                if word in _KEYWORDS:
+                    in_index = any(bracket in "({" for bracket in stack)
+                    self.add("kw", word, number, column, space, index_end=word == "end" and in_index)
+                else:
+                    self.add("name", word, number, column, space)
+                position = match.end()
+            else:
+                for operator in _OPERATORS:
+                    if text.startswith(operator, position):
+                        break
+                else:
+                    self.error(number, column, f"Unexpected character {character!r}")
+                if operator == ".'" and not (same_line and (
+                        previous.kind in ("name", "num", "str", "dstr") or previous.text in _VALUE_END)):
+                    operator = "."
+                if operator in ("(", "[", "{"):
+                    stack.append(operator)
+                    self.opened.append((number, column))
+                elif operator in (")", "]", "}"):
+                    expected = {")": "(", "]": "[", "}": "{"}[operator]
+                    if not stack or stack[-1] != expected:
+                        self.error(number, column, f"Unmatched {operator!r}")
+                    stack.pop()
+                    self.opened.pop()
+                self.add("op", operator, number, column, space)
+                position += len(operator)
+            space = False
+            first_on_line = False
+        return False
+
+    def string(self, number, text, position, quote, space):
+        end = position + 1
+        while True:
+            end = text.find(quote, end)
+            if end < 0:
+                self.error(number, position + 1, "Text literal is not closed")
+            if text.startswith(quote * 2, end):
+                end += 2
+                continue
+            break
+        value = text[position + 1:end].replace(quote * 2, quote)
+        self.add("str" if quote == "'" else "dstr", text[position:end + 1], number, position + 1, space, value)
+        return end + 1
+
+    def command(self, number, text, position, space):
+        """Command syntax such as ``hold on`` or ``format long``: the arguments are words."""
+        match = _NAME.match(text, position)
+        if not match or match[0] in _KEYWORDS or match[0] in self.variables:
+            return None
+        after = match.end()
+        if after >= len(text) or text[after] not in " \t":
+            return None
+        start = after
+        while start < len(text) and text[start] in " \t":
+            start += 1
+        if start >= len(text) or text[start] in "=(,;%":
+            return None
+        for operator in _COMMAND_OPERATORS:
+            if text.startswith(operator, start):
+                following = start + len(operator)
+                if following >= len(text) or text[following] in " \t" or operator == "=":
+                    return None
+                break
+        words, position = [], start
+        while position < len(text):
+            character = text[position]
+            if character in " \t":
+                position += 1
+                continue
+            if character in ",;%":
+                break
+            if character == "'":
+                end = position + 1
+                value = []
+                while True:
+                    found = text.find("'", end)
+                    if found < 0:
+                        self.error(number, position + 1, "Text literal is not closed")
+                    value.append(text[end:found])
+                    if text.startswith("''", found):
+                        value.append("'")
+                        end = found + 2
+                        continue
+                    break
+                words.append("".join(value))
+                position = found + 1
+                continue
+            end = position
+            while end < len(text) and text[end] not in " \t,;%":
+                end += 1
+            words.append(text[position:end])
+            position = end
+        self.add("cmd", match[0], number, position + 1 - (position - match.start()), space, words)
+        self.tokens[-1].col = match.start() + 1
+        return position
+
+
+def _assigned_names_by_text(source):
+    names = set(re.findall(r"(?m)^[ \t]*([A-Za-z][A-Za-z0-9_]*)\s*(?:\([^=]*\)|\{[^=]*\}|\.[A-Za-z][\w.]*)?\s*=(?!=)",
+                           source))
+    for group in re.findall(r"\[([^\]=]*)\]\s*=(?!=)", source):
+        names.update(re.findall(r"[A-Za-z][A-Za-z0-9_]*", group))
+    for header in re.findall(r"(?m)^\s*function\b([^\n%]*)", source):
+        names.update(re.findall(r"[A-Za-z][A-Za-z0-9_]*", header))
+    names.update(re.findall(r"(?m)\bfor\s*\(?\s*([A-Za-z][A-Za-z0-9_]*)\s*=", source))
+    return names
+
+
+# ======================================================================= syntax tree
+
+@dataclass
+class _Node:
+    line: int
+    col: int
+
+
+@dataclass
+class _Num(_Node):
+    text: str
+
+
+@dataclass
+class _Str(_Node):
+    value: str
+    double: bool
+
+
+@dataclass
+class _Name(_Node):
+    name: str
+
+
+@dataclass
+class _End(_Node):
+    pass
+
+
+@dataclass
+class _Colon(_Node):
+    pass
+
+
+@dataclass
+class _Binary(_Node):
+    op: str
+    left: _Node
+    right: _Node
+
+
+@dataclass
+class _Unary(_Node):
+    op: str
+    operand: _Node
+
+
+@dataclass
+class _Transpose(_Node):
+    operand: _Node
+    conjugate: bool
+
+
+@dataclass
+class _Range(_Node):
+    start: _Node
+    step: Optional[_Node]
+    stop: _Node
+
+
+@dataclass
+class _Index(_Node):
+    target: _Node
+    args: list
+    brace: bool
+
+
+@dataclass
+class _Field(_Node):
+    target: _Node
+    name: Optional[str]
+    dynamic: Optional[_Node] = None
+
+
+@dataclass
+class _Matrix(_Node):
+    rows: list
+    cell: bool
+
+
+@dataclass
+class _Anonymous(_Node):
+    params: list
+    body: _Node
+
+
+@dataclass
+class _Handle(_Node):
+    name: str
+
+
+@dataclass
+class _Ignore(_Node):
+    pass
+
+
+@dataclass
+class _Stmt:
+    line: int
+    col: int
+
+
+@dataclass
+class _ExprStmt(_Stmt):
+    expr: _Node
+    display: bool
+
+
+@dataclass
+class _Assign(_Stmt):
+    targets: list
+    value: _Node
+    display: bool
+
+
+@dataclass
+class _If(_Stmt):
+    clauses: list  # (line, condition, body)
+    orelse: Optional[list]
+    else_line: int
+    end_line: int
+
+
+@dataclass
+class _For(_Stmt):
+    variable: _Node
+    iterable: _Node
+    body: list
+    end_line: int
+
+
+@dataclass
+class _While(_Stmt):
+    condition: _Node
+    body: list
+    end_line: int
+
+
+@dataclass
+class _Switch(_Stmt):
+    subject: _Node
+    cases: list  # (line, value, body)
+    otherwise: Optional[tuple]  # (line, body)
+    end_line: int
+
+
+@dataclass
+class _Try(_Stmt):
+    body: list
+    catch_line: int
+    identifier: Optional[str]
+    handler: list
+    end_line: int
+
+
+@dataclass
+class _Simple(_Stmt):
+    keyword: str  # break, continue, return
+
+
+@dataclass
+class _Declare(_Stmt):
+    keyword: str  # global, persistent
+    names: list
+
+
+@dataclass
+class _Command(_Stmt):
+    name: str
+    words: list
+    display: bool
+
+
+@dataclass
+class _Function(_Stmt):
+    name: str
+    params: list
+    outputs: list
+    body: list
+    end_line: int
+    functions: list = field(default_factory=list)  # nested functions
+
+
+# ======================================================================= parser
+
+class _Parser:
+    def __init__(self, tokens, filename):
+        self.tokens = tokens
+        self.filename = filename
         self.position = 0
+        self.matrix = False  # parsing elements of [] or {}: whitespace separates elements
 
     @property
     def token(self):
         return self.tokens[self.position]
 
+    def peek(self, offset=1):
+        index = min(self.position + offset, len(self.tokens) - 1)
+        return self.tokens[index]
+
     def advance(self):
         token = self.token
-        if token.kind != "end":
+        if token.kind != "eof":
             self.position += 1
         return token
 
-    def take(self, text):
-        if self.token.text == text:
-            self.advance()
-            return True
-        return False
+    def at(self, text, kind="op"):
+        return self.token.kind == kind and self.token.text == text
 
-    def expect(self, text):
-        if not self.take(text):
+    def take(self, text, kind="op"):
+        if self.at(text, kind):
+            return self.advance()
+        return None
+
+    def expect(self, text, kind="op"):
+        token = self.take(text, kind)
+        if token is None:
             self.error(f"Expected {text!r}")
+        return token
 
     def error(self, message, token=None):
         token = self.token if token is None else token
-        if token.text == "...":
-            message = "Line continuations are outside the supported .m subset"
-        raise MScriptImportError(self.filename, self.line, token.start + 1, message)
+        raise MScriptImportError(self.filename, token.line, token.col, message)
 
-    def name(self, token):
-        if token.text in _M_KEYWORDS or keyword.iskeyword(token.text):
-            self.error(f"Unsupported keyword or identifier {token.text!r}", token)
-        return token.text
+    # ------------------------------------------------------------ statements
+
+    def parse_file(self):
+        """Return (script statements, functions, endless) for the whole file."""
+        openers = sum(1 for t in self.tokens if t.kind == "kw" and t.text in _BLOCK_OPENERS)
+        ends = sum(1 for t in self.tokens if t.kind == "kw" and t.text == "end" and not t.index_end)
+        functions = sum(1 for t in self.tokens if t.kind == "kw" and t.text == "function")
+        self.endless = functions and ends == openers - functions
+        statements, functions_found = [], []
+        while True:
+            body, stop = self.block(("function",), top=True)
+            statements.extend(body)
+            if stop.kind == "eof":
+                break
+            functions_found.append(self.function())
+        return statements, functions_found
+
+    def block(self, enders, top=False):
+        statements = []
+        while True:
+            token = self.token
+            if token.kind == "eof":
+                if not top and "eof" not in enders:
+                    self.error("Missing 'end' for a block")
+                return statements, token
+            if token.kind == "nl" or token.kind == "op" and token.text in ",;":
+                self.advance()
+                continue
+            if token.kind == "kw" and token.text in enders:
+                return statements, token
+            statements.append(self.statement())
+
+    def terminator(self):
+        """Consume the statement separator and return whether the result is displayed."""
+        token = self.token
+        if token.kind == "op" and token.text == ";":
+            self.advance()
+            return False
+        if token.kind == "op" and token.text == ",":
+            self.advance()
+            return True
+        if token.kind in ("nl", "eof"):
+            return True
+        if token.kind == "kw" and token.text in ("end", "else", "elseif", "case", "otherwise", "catch",
+                                                   "function"):
+            return True
+        self.error("Unexpected token after statement")
 
     def statement(self):
-        first = self.token
-        generated = ""
-        if first.kind == "name" and self.tokens[1].text == "=":
-            name = self.name(self.advance())
-            if name in _RESERVED_NAMES:
-                self.error(f"{name!r} is reserved by the .m importer", first)
+        token = self.token
+        if token.kind == "kw":
+            handler = getattr(self, f"statement_{token.text}", None)
+            if handler is None:
+                if token.text in ("classdef", "spmd"):
+                    self.error(f"{token.text!r} blocks are outside the supported .m subset")
+                self.error(f"Unexpected keyword {token.text!r}")
+            return handler()
+        if token.kind == "cmd":
             self.advance()
-            generated = f"{name} = {self.expression()}"
-            self.defined.add(name)
-        elif first.kind == "name" and first.text in _EXTENDED_STATEMENTS and first.text not in self.defined:
-            name = self.advance().text
-            generated = self.call(name, first, _EXTENDED_CALLS[name])
-        elif first.kind == "name" and first.text in _STATEMENTS:
-            name = self.advance().text
-            if name in _BARE_CALLS and (self.token.kind == "end" or self.token.text == ";"):
-                generated = _function(f"__mscript_{name}")
-            elif self.token.kind == "name" and self.token.text in _COMMAND_STATES.get(name, ()):
-                generated = _function(f"__mscript_{name}", repr(self.advance().text))
-            else:
-                generated = self.call(name, first, _STATEMENTS[name])
-        elif first.kind != "end":
-            if first.kind == "name":
-                self.name(first)
-            self.error("Expected a single assignment or a supported statement call")
-        self.take(";")
-        if self.token.kind != "end":
-            self.error("Unexpected token after statement")
-        if self.comment:
-            comment = self.comment[1:]
-            if self.line <= 2 and not generated:
-                # Keep .m comments from becoming Python source-encoding declarations.
-                comment = re.sub(r"coding(?=[:=])", "Coding", comment)
-            generated += ("  " if generated else "") + "#" + comment
-        return generated
+            display = self.terminator()
+            return _Command(token.line, token.col, token.text, list(token.value), display)
+        if token.kind == "op" and token.text == "[" and self.multiple_assignment():
+            return self.multi_assign()
+        expression = self.expression()
+        if self.at("="):
+            self.check_target(expression)
+            self.advance()
+            value = self.expression()
+            display = self.terminator()
+            return _Assign(token.line, token.col, [expression], value, display)
+        display = self.terminator()
+        return _ExprStmt(token.line, token.col, expression, display)
 
-    def expression(self, minimum=0):
-        left = self.operand()
-        saw_power_or_transpose = False
-        while _PRECEDENCE.get(self.token.text, -1) >= minimum:
-            token = self.advance()
-            operator = token.text
-            precedence = _PRECEDENCE[operator]
-            if operator in _TRANSPOSES:
-                left = _function("__mscript_transpose", left, str(operator == "'"))
-                saw_power_or_transpose = True
+    def check_target(self, node):
+        root = node
+        while isinstance(root, (_Index, _Field)):
+            root = root.target
+        if not isinstance(root, _Name):
+            self.error("The left side of an assignment must be a variable", self._token_at(node))
+
+    def _token_at(self, node):
+        return _Token("op", "", node.line, node.col)
+
+    def multiple_assignment(self):
+        depth = 0
+        for offset in range(len(self.tokens) - self.position):
+            token = self.peek(offset)
+            if token.kind in ("nl", "eof"):
+                return False
+            if token.kind == "op" and token.text in "([{":
+                depth += 1
+            elif token.kind == "op" and token.text in ")]}":
+                depth -= 1
+                if depth == 0:
+                    following = self.peek(offset + 1)
+                    return following.kind == "op" and following.text == "="
+        return False
+
+    def multi_assign(self):
+        start = self.expect("[")
+        targets = []
+        saved = self.matrix
+        self.matrix = True
+        while not self.at("]"):
+            if self.take(","):
                 continue
-            signed_exponent = operator in _POWERS and self.token.text in {"+", "-"}
-            if signed_exponent:
-                if saw_power_or_transpose:
-                    self.error("Parenthesize chained powers or transposes with a signed exponent", token)
-                right = self.operand(precedence + 1)
-            else:
-                right = self.expression(precedence + 1)
-            if signed_exponent and self.token.text in _POWERS | _TRANSPOSES:
-                self.error("Parenthesize chained powers or transposes with a signed exponent")
-            saw_power_or_transpose = operator in _POWERS
-            if operator == ":":
-                if self.take(":"):
-                    left = _function("__mscript_range", left, right, self.expression(precedence + 1))
+            token = self.token
+            if token.kind == "op" and token.text in ("~", "!") and self.peek().kind == "op" \
+                    and self.peek().text in (",", "]"):
+                self.advance()
+                targets.append(_Ignore(token.line, token.col))
+                continue
+            if token.kind != "name":
+                self.error("Expected a variable in the output list")
+            target = self.postfix(_Name(token.line, token.col, self.advance().text))
+            targets.append(target)
+        self.matrix = saved
+        self.expect("]")
+        self.expect("=")
+        value = self.expression()
+        display = self.terminator()
+        return _Assign(start.line, start.col, targets, value, display)
+
+    def body_until(self, enders):
+        body, stop = self.block(enders)
+        if stop.kind == "eof":
+            self.error("Missing 'end' for a block", stop)
+        return body, stop
+
+    def statement_if(self):
+        start = self.advance()
+        clauses = []
+        condition = self.expression()
+        self.take(",") or self.take(";")
+        body, stop = self.body_until(("elseif", "else", "end"))
+        clauses.append((start.line, condition, body))
+        orelse, else_line = None, 0
+        while stop.text == "elseif":
+            self.advance()
+            condition = self.expression()
+            self.take(",") or self.take(";")
+            body, next_stop = self.body_until(("elseif", "else", "end"))
+            clauses.append((stop.line, condition, body))
+            stop = next_stop
+        if stop.text == "else":
+            self.advance()
+            else_line = stop.line
+            orelse, stop = self.body_until(("end",))
+        end = self.expect("end", "kw")
+        return _If(start.line, start.col, clauses, orelse, else_line, end.line)
+
+    def statement_for(self):
+        start = self.advance()
+        parenthesized = self.take("(")
+        if self.token.kind != "name":
+            self.error("Expected a loop variable")
+        variable = self.postfix(_Name(self.token.line, self.token.col, self.advance().text), assignment=True)
+        self.expect("=")
+        iterable = self.expression()
+        if parenthesized:
+            self.expect(")")
+        self.take(",") or self.take(";")
+        body, _ = self.body_until(("end",))
+        end = self.expect("end", "kw")
+        return _For(start.line, start.col, variable, iterable, body, end.line)
+
+    statement_parfor = statement_for
+
+    def statement_while(self):
+        start = self.advance()
+        condition = self.expression()
+        self.take(",") or self.take(";")
+        body, _ = self.body_until(("end",))
+        end = self.expect("end", "kw")
+        return _While(start.line, start.col, condition, body, end.line)
+
+    def statement_switch(self):
+        start = self.advance()
+        subject = self.expression()
+        cases, otherwise = [], None
+        while True:
+            token = self.token
+            if token.kind == "nl" or token.kind == "op" and token.text in ",;":
+                self.advance()
+                continue
+            break
+        while self.at("case", "kw"):
+            case = self.advance()
+            value = self.expression()
+            self.take(",") or self.take(";")
+            body, _ = self.body_until(("case", "otherwise", "end"))
+            cases.append((case.line, value, body))
+        if self.at("otherwise", "kw"):
+            other = self.advance()
+            self.take(",") or self.take(";")
+            body, _ = self.body_until(("end",))
+            otherwise = (other.line, body)
+        if not self.at("end", "kw"):
+            self.error("Expected 'case', 'otherwise' or 'end' in a switch block")
+        end = self.advance()
+        return _Switch(start.line, start.col, subject, cases, otherwise, end.line)
+
+    def statement_try(self):
+        start = self.advance()
+        self.take(",") or self.take(";")
+        body, stop = self.body_until(("catch", "end"))
+        catch_line, identifier, handler = 0, None, []
+        if stop.text == "catch":
+            catch = self.advance()
+            catch_line = catch.line
+            if self.token.kind == "name" and self.token.line == catch.line and (
+                    self.peek().kind in ("nl", "eof") or self.peek().kind == "op" and self.peek().text in ",;"):
+                identifier = self.advance().text
+            self.take(",") or self.take(";")
+            handler, _ = self.body_until(("end",))
+        end = self.expect("end", "kw")
+        return _Try(start.line, start.col, body, catch_line, identifier, handler, end.line)
+
+    def statement_break(self):
+        token = self.advance()
+        self.terminator()
+        return _Simple(token.line, token.col, token.text)
+
+    statement_continue = statement_return = statement_break
+
+    def statement_global(self):
+        token = self.advance()
+        names = []
+        while self.token.kind == "name":
+            names.append(self.advance().text)
+        if self.token.kind == "cmd":
+            names.append(self.token.text)
+            names.extend(self.advance().value)
+        self.terminator()
+        return _Declare(token.line, token.col, token.text, names)
+
+    statement_persistent = statement_global
+
+    def statement_function(self):
+        return self.function(nested=True)
+
+    def function(self, nested=False):
+        start = self.expect("function", "kw")
+        outputs = []
+        if self.at("["):
+            self.advance()
+            while not self.at("]"):
+                if self.take(","):
+                    continue
+                if self.token.kind != "name":
+                    self.error("Expected an output name")
+                outputs.append(self.advance().text)
+            self.advance()
+            self.expect("=")
+        name_token = self.token
+        if name_token.kind == "cmd":
+            # "function name" alone on a line can look like command syntax to the lexer.
+            self.error("Unexpected text after the function name", name_token)
+        if name_token.kind != "name":
+            self.error("Expected a function name")
+        self.advance()
+        if self.at("="):
+            outputs = [name_token.text]
+            self.advance()
+            name_token = self.token
+            if name_token.kind != "name":
+                self.error("Expected a function name")
+            self.advance()
+        name = name_token.text
+        while self.at("."):
+            self.advance()
+            if self.token.kind != "name":
+                self.error("Expected a function name")
+            name += "." + self.advance().text
+        params = []
+        if self.take("("):
+            while not self.at(")"):
+                if self.take(","):
+                    continue
+                token = self.token
+                if token.kind == "op" and token.text in ("~", "!"):
+                    self.advance()
+                    params.append("~")
+                elif token.kind == "name":
+                    params.append(self.advance().text)
                 else:
-                    left = _function("__mscript_range", left, "1.0", right)
-                if self.token.text == ":":
-                    self.error("A range takes two or three operands")
-            elif operator in _BINARY_FUNCTIONS:
-                left = _function(_BINARY_FUNCTIONS[operator], left, right)
-            else:
-                python_operator = "*" if operator == ".*" else operator
-                left = f"({left} {python_operator} {right})"
+                    self.error("Expected a parameter name")
+            self.advance()
+        if "." in name:
+            self.error("Class methods are outside the supported .m subset", name_token)
+        enders = ("function", "eof") if self.endless else ("end", "function")
+        body, functions = [], []
+        while True:
+            part, stop = self.block(enders)
+            body.extend(part)
+            if stop.kind == "eof":
+                if not self.endless:
+                    self.error(f"Missing 'end' for function {name!r}", stop)
+                end_line = stop.line
+                break
+            if stop.text == "function":
+                if self.endless:
+                    end_line = stop.line
+                    break
+                functions.append(self.function(nested=True))
+                continue
+            end_line = self.advance().line
+            break
+        return _Function(start.line, start.col, name, params, outputs, body, end_line, functions)
+
+    # ------------------------------------------------------------ expressions
+
+    def expression(self):
+        return self.binary(0)
+
+    _LEVELS = (("||",), ("&&",), ("|",), ("&",), ("==", "~=", "!=", "<", "<=", ">", ">="))
+
+    def element_boundary(self):
+        """Inside [] or {}, a spaced sign before an unspaced operand starts a new element."""
+        token = self.token
+        if not self.matrix or not token.space:
+            return False
+        following = self.peek()
+        return token.text in ("+", "-") and not following.space and following.kind != "eof"
+
+    def binary(self, level):
+        if level == len(self._LEVELS):
+            return self.range()
+        left = self.binary(level + 1)
+        while self.token.kind == "op" and self.token.text in self._LEVELS[level] and not self.element_boundary():
+            operator = self.advance()
+            right = self.binary(level + 1)
+            left = _Binary(operator.line, operator.col, operator.text, left, right)
         return left
 
-    def operand(self, unary_precedence=40):
-        token = self.advance()
-        if token.kind == "number":
-            return _number(token.text)
-        if token.text in {"+", "-"}:
-            return f"({token.text}{self.expression(unary_precedence)})"
-        if token.text == "(":
+    def range(self):
+        start = self.additive()
+        if not self.at(":") or self.colon_is_argument():
+            return start
+        colon = self.advance()
+        middle = self.additive()
+        if self.at(":") and not self.colon_is_argument():
+            self.advance()
+            stop = self.additive()
+            if self.at(":"):
+                self.error("A range takes two or three operands")
+            return _Range(colon.line, colon.col, start, middle, stop)
+        return _Range(colon.line, colon.col, start, None, middle)
+
+    def colon_is_argument(self):
+        following = self.peek()
+        return following.kind == "op" and following.text in (",", ")", "}") or following.kind == "eof"
+
+    def additive(self):
+        left = self.multiplicative()
+        while self.token.kind == "op" and self.token.text in ("+", "-") and not self.element_boundary():
+            operator = self.advance()
+            right = self.multiplicative()
+            left = _Binary(operator.line, operator.col, operator.text, left, right)
+        return left
+
+    def multiplicative(self):
+        left = self.unary()
+        while self.token.kind == "op" and self.token.text in ("*", "/", "\\", ".*", "./", ".\\"):
+            operator = self.advance()
+            right = self.unary()
+            left = _Binary(operator.line, operator.col, operator.text, left, right)
+        return left
+
+    def unary(self):
+        token = self.token
+        if token.kind == "op" and token.text in ("-", "+", "~", "!"):
+            self.advance()
+            operand = self.unary()
+            return _Unary(token.line, token.col, "~" if token.text == "!" else token.text, operand)
+        return self.power()
+
+    def power(self):
+        left = self.postfix(self.primary())
+        saw_power = False
+        while self.token.kind == "op" and self.token.text in ("^", ".^", "'", ".'"):
+            if self.matrix and self.token.space and self.token.text in ("^", ".^") and not self.peek().space:
+                break
+            operator = self.advance()
+            if operator.text in ("'", ".'"):
+                left = _Transpose(operator.line, operator.col, left, operator.text == "'")
+                saw_power = True
+                continue
+            signed = self.token.kind == "op" and self.token.text in ("+", "-", "~", "!")
+            if signed:
+                if saw_power:
+                    self.error("Parenthesize chained powers or transposes with a signed exponent", operator)
+                sign = self.advance()
+                operand = self.postfix(self.primary())
+                right = _Unary(sign.line, sign.col, "~" if sign.text == "!" else sign.text, operand)
+                if self.token.kind == "op" and self.token.text in ("^", ".^", "'", ".'"):
+                    self.error("Parenthesize chained powers or transposes with a signed exponent")
+            else:
+                right = self.postfix(self.primary())
+            saw_power = True
+            left = _Binary(operator.line, operator.col, operator.text, left, right)
+        return left
+
+    def postfix(self, node, assignment=False):
+        while True:
+            token = self.token
+            if token.kind != "op" or self.matrix and token.space:
+                return node
+            if token.text == "(" or token.text == "{":
+                if assignment and token.text == "(" and False:
+                    return node
+                self.advance()
+                closing = ")" if token.text == "(" else "}"
+                args = self.arguments(closing)
+                node = _Index(token.line, token.col, node, args, token.text == "{")
+            elif token.text == "." and self.peek().kind == "name" and not (self.matrix and self.peek().space):
+                self.advance()
+                name = self.advance()
+                node = _Field(token.line, token.col, node, name.text)
+            elif token.text == "." and self.peek().kind == "kw" and not self.peek().space:
+                self.advance()
+                name = self.advance()
+                node = _Field(token.line, token.col, node, name.text)
+            elif token.text == "." and self.peek().kind == "op" and self.peek().text == "(":
+                self.advance()
+                self.advance()
+                saved, self.matrix = self.matrix, False
+                dynamic = self.expression()
+                self.matrix = saved
+                self.expect(")")
+                node = _Field(token.line, token.col, node, None, dynamic)
+            else:
+                return node
+
+    def arguments(self, closing):
+        saved, self.matrix = self.matrix, False
+        args = []
+        while True:
+            while self.token.kind == "nl":
+                self.advance()
+            if self.take(closing):
+                break
+            token = self.token
+            if token.kind == "op" and token.text == ":" and self.colon_is_argument():
+                self.advance()
+                args.append(_Colon(token.line, token.col))
+            else:
+                args.append(self.expression())
+            if self.take(closing):
+                break
+            self.expect(",")
+        self.matrix = saved
+        return args
+
+    def primary(self):
+        token = self.token
+        if token.kind == "num":
+            self.advance()
+            return _Num(token.line, token.col, token.text)
+        if token.kind in ("str", "dstr"):
+            self.advance()
+            return _Str(token.line, token.col, token.value, token.kind == "dstr")
+        if token.kind == "name":
+            self.advance()
+            return _Name(token.line, token.col, token.text)
+        if token.kind == "kw" and token.text == "end" and token.index_end:
+            self.advance()
+            return _End(token.line, token.col)
+        if token.kind == "op" and token.text == "(":
+            self.advance()
+            saved, self.matrix = self.matrix, False
             value = self.expression()
+            self.matrix = saved
             self.expect(")")
             return value
-        if token.text == "[":
-            return self.matrix()
-        if token.kind == "name":
-            name = self.name(token)
-            if self.token.text == "(":
-                if name in self.defined:
-                    return self.call(name, token, (1, 2), indexing=True)
-                if name in _CALLS:
-                    return self.call(name, token, _CALLS[name])
-                if name in _EXTENDED_CALLS:
-                    return self.call(name, token, _EXTENDED_CALLS[name])
-                self.error(f"Unsupported function or array indexing {name!r}", token)
-            if name in self.defined:
-                return name
-            if name in _CONSTANTS:
-                return _CONSTANTS[name]
-            self.error(f"Unknown variable {name!r}; define it before using it", token)
-        self.error("Expected a supported numeric expression", token)
-
-    def call(self, name, token, arity, *, indexing=False):
-        self.expect("(")
-        arguments = []
-        if not self.take(")"):
-            while True:
-                argument = self.token
-                accepts_text = (not indexing and (name in _EXTENDED_CALLS
-                                or len(arguments) in _TEXT_ARGUMENTS.get(name, ())
-                                or name == "legend" or name in _PLOT_LINES and bool(arguments)))
-                if argument.kind == "text" and accepts_text:
-                    self.advance()
-                    quote = argument.text[0]
-                    value = argument.text[1:-1].replace(quote * 2, quote)
-                    if name in {"mean", "sum"} and value != "all":
-                        self.error(f"{name!r} accepts only 'all' as a text argument", argument)
-                    if name == "hold" and value not in {"on", "off"}:
-                        self.error("'hold' accepts only 'on' or 'off' as a text argument", argument)
-                    if name == "close" and value != "all":
-                        self.error("'close' accepts only 'all' as a text argument", argument)
-                    if name == "sprintf" and not arguments and quote == "'":
-                        arguments.append(_function("__mscript_char", repr(value)))
+        if token.kind == "op" and token.text in ("[", "{"):
+            return self.matrix_literal()
+        if token.kind == "op" and token.text == "@":
+            self.advance()
+            if self.at("("):
+                self.advance()
+                params = []
+                while not self.at(")"):
+                    if self.take(","):
+                        continue
+                    if self.token.kind == "op" and self.token.text in ("~", "!"):
+                        self.advance()
+                        params.append("~")
+                    elif self.token.kind == "name":
+                        params.append(self.advance().text)
                     else:
-                        arguments.append(repr(value))
-                else:
-                    if name in _TEXT_ONLY:
-                        self.error(f"{name!r} requires a literal text argument", argument)
-                    arguments.append(self.expression())
-                if not self.take(","):
-                    self.expect(")")
-                    break
-        if len(arguments) < arity[0] or arity[1] is not None and len(arguments) > arity[1]:
-            self.error(f"Unsupported argument count for {name!r}", token)
-        if indexing:
-            return _function("__mscript_index", name, *arguments)
-        return _function(f"__mscript_{name}", *arguments)
+                        self.error("Expected a parameter name")
+                self.advance()
+                saved, self.matrix = self.matrix, False
+                body = self.expression()
+                self.matrix = saved
+                return _Anonymous(token.line, token.col, params, body)
+            if self.token.kind != "name":
+                self.error("Expected a function name after '@'")
+            name = self.advance().text
+            while self.at(".") and self.peek().kind == "name":
+                self.advance()
+                name += "." + self.advance().text
+            return _Handle(token.line, token.col, name)
+        if token.kind == "cmd":
+            self.error("Unexpected text")
+        if token.kind == "kw":
+            self.error(f"Unexpected keyword {token.text!r}")
+        if token.kind in ("nl", "eof"):
+            self.error("Expression is incomplete")
+        self.error("Expected a value")
 
-    def matrix(self):
-        if self.take("]"):
-            return "__mscript_zeros(0)"
-        rows = []
-        width = None
+    def matrix_literal(self):
+        opening = self.advance()
+        closing = "]" if opening.text == "[" else "}"
+        saved, self.matrix = self.matrix, True
+        rows, row = [], []
         while True:
-            first = self.token
-            row = [self.matrix_entry()]
-            while self.token.text not in {";", "]"}:
-                previous = self.tokens[self.position - 1]
-                if not self.take(","):
-                    if self.token.kind == "end" or self.token.start == previous.end:
-                        self.error("Expected a matrix entry separator or closing ']'")
-                row.append(self.matrix_entry())
-            if width is None:
-                width = len(row)
-            elif len(row) != width:
-                self.error("Matrix literal rows must have the same length", first)
-            rows.append("[" + ", ".join(row) + "]")
-            if self.take("]"):
-                return "__mscript_array([" + ", ".join(rows) + "])"
-            self.expect(";")
-
-    def matrix_entry(self):
-        sign = ""
-        if self.token.text in {"+", "-"}:
-            prefix = self.advance()
-            if self.token.start != prefix.end:
-                self.error("A matrix literal sign must touch its numeric entry", prefix)
-            sign = prefix.text
-        token = self.advance()
-        if token.kind != "number":
-            self.error("Matrix literals accept only numeric entries", token)
-        value = sign + _number(token.text)
-        if self.token.text in {"+", "-"} and self.token.start == token.end:
-            imaginary = self.tokens[self.position + 1]
-            if (
-                not token.text.endswith(("i", "j")) and imaginary.kind == "number"
-                and imaginary.text.endswith(("i", "j")) and imaginary.start == self.token.end
-            ):
-                value += " " + self.advance().text + " " + _number(self.advance().text)
-        return value
+            token = self.token
+            if token.kind == "op" and token.text == closing:
+                self.advance()
+                break
+            if token.kind == "op" and token.text == ";":
+                self.advance()
+                if row:
+                    rows.append(row)
+                row = []
+                continue
+            if token.kind == "op" and token.text == ",":
+                self.advance()
+                continue
+            if token.kind == "eof":
+                self.error("Expected a matrix entry separator or closing ']'")
+            if token.kind == "nl":
+                self.advance()
+                continue
+            row.append(self.expression())
+            following = self.token
+            if following.kind == "op" and following.text in (",", ";", closing):
+                continue
+            if following.kind == "eof" or following.kind == "nl":
+                self.error("Expected a matrix entry separator or closing ']'")
+            if not following.space:
+                self.error("Expected a matrix entry separator or closing ']'")
+        if row:
+            rows.append(row)
+        self.matrix = saved
+        return _Matrix(opening.line, opening.col, rows, closing == "}")
 
 
-_SUPPORTED_FUNCTIONS = _CALLS.keys() | _EXTENDED_CALLS.keys() | _STATEMENTS.keys()
+# ======================================================================= analysis
+
+def _walk_statements(statements):
+    for statement in statements:
+        yield statement
+        if isinstance(statement, _If):
+            for _, _, body in statement.clauses:
+                yield from _walk_statements(body)
+            if statement.orelse:
+                yield from _walk_statements(statement.orelse)
+        elif isinstance(statement, (_For, _While)):
+            yield from _walk_statements(statement.body)
+        elif isinstance(statement, _Switch):
+            for _, _, body in statement.cases:
+                yield from _walk_statements(body)
+            if statement.otherwise:
+                yield from _walk_statements(statement.otherwise[1])
+        elif isinstance(statement, _Try):
+            yield from _walk_statements(statement.body)
+            yield from _walk_statements(statement.handler)
+
+
+def _root(node):
+    while isinstance(node, (_Index, _Field)):
+        node = node.target
+    return node
+
+
+def _assigned(statements):
+    names, mutated = set(), set()
+    for statement in _walk_statements(statements):
+        targets = []
+        if isinstance(statement, _Assign):
+            targets = statement.targets
+        elif isinstance(statement, _For):
+            targets = [statement.variable]
+        elif isinstance(statement, _Declare):
+            names.update(statement.names)
+        elif isinstance(statement, _Try) and statement.identifier:
+            names.add(statement.identifier)
+        for target in targets:
+            root = _root(target)
+            if isinstance(root, _Name):
+                names.add(root.name)
+                if root is not target:
+                    mutated.add(root.name)
+    return names, mutated
+
+
+def _expressions(statement):
+    if isinstance(statement, _ExprStmt):
+        yield statement.expr
+    elif isinstance(statement, _Assign):
+        yield from statement.targets
+        yield statement.value
+    elif isinstance(statement, _If):
+        for _, condition, _ in statement.clauses:
+            yield condition
+    elif isinstance(statement, _For):
+        yield statement.variable
+        yield statement.iterable
+    elif isinstance(statement, _While):
+        yield statement.condition
+    elif isinstance(statement, _Switch):
+        yield statement.subject
+        for _, value, _ in statement.cases:
+            yield value
+
+
+def _children(node):
+    if isinstance(node, _Binary):
+        return (node.left, node.right)
+    if isinstance(node, (_Unary, _Transpose)):
+        return (node.operand,)
+    if isinstance(node, _Range):
+        return tuple(n for n in (node.start, node.step, node.stop) if n is not None)
+    if isinstance(node, _Index):
+        return (node.target, *node.args)
+    if isinstance(node, _Field):
+        return (node.target,) + ((node.dynamic,) if node.dynamic is not None else ())
+    if isinstance(node, _Matrix):
+        return tuple(item for row in node.rows for item in row)
+    if isinstance(node, _Anonymous):
+        return (node.body,)
+    return ()
+
+
+def _uses(statements, variables, found, bound=frozenset()):
+    """Record names used like functions: (name, line, column, called)."""
+    for statement in _walk_statements(statements):
+        if isinstance(statement, _Command):
+            found.append((statement.name, statement.line, statement.col, True))
+            continue
+        for expression in _expressions(statement):
+            called_name = (isinstance(statement, _ExprStmt) and expression is statement.expr
+                           or isinstance(statement, _Assign) and len(statement.targets) > 1
+                           and expression is statement.value)
+            if called_name and isinstance(expression, _Name) and expression.name not in variables \
+                    and expression.name not in bound:
+                found.append((expression.name, expression.line, expression.col, True))
+                continue
+            _expression_uses(expression, variables, found, bound)
+
+
+def _expression_uses(node, variables, found, bound):
+    if isinstance(node, _Name):
+        if node.name not in variables and node.name not in bound:
+            found.append((node.name, node.line, node.col, False))
+        return
+    if isinstance(node, _Handle):
+        found.append((node.name, node.line, node.col, True))
+        return
+    if isinstance(node, _Index) and isinstance(node.target, _Name) and node.target.name not in variables \
+            and node.target.name not in bound:
+        found.append((node.target.name, node.target.line, node.target.col, True))
+        for arg in node.args:
+            _expression_uses(arg, variables, found, bound)
+        return
+    if isinstance(node, _Anonymous):
+        _expression_uses(node.body, variables, found, bound | set(node.params))
+        return
+    if isinstance(node, _Index) and isinstance(node.target, _Field):
+        dotted = _dotted(node.target)
+        root = _root(node)
+        if isinstance(root, _Name) and root.name not in variables and root.name not in bound \
+                and "." in dotted and dotted != "containers.Map":
+            found.append((dotted, root.line, root.col, True))
+            for arg in node.args:
+                _expression_uses(arg, variables, found, bound)
+            return
+    for child in _children(node):
+        _expression_uses(child, variables, found, bound)
+
+
+# ======================================================================= names
+
+_CONSTANTS = {
+    "pi": "pi()", "eps": "eps()", "Inf": "Inf()", "inf": "Inf()", "NaN": "NaN()", "nan": "NaN()",
+    "i": "1j", "j": "1j", "true": "True", "false": "False",
+}
+_CONSTANT_CALLS = {"pi", "eps", "Inf", "inf", "NaN", "nan", "true", "false"}
+# Language functions that the runtime provides; the value is the generated Python name.
+_LANGUAGE = {
+    "error": "__mscript_error", "warning": "__mscript_warning", "rethrow": "__mscript_rethrow",
+    "assert": "__mscript_assert", "tic": "__mscript_tic", "toc": "__mscript_toc", "clc": "__mscript_clc",
+    "drawnow": "__mscript_drawnow", "format": "__mscript_format", "pause": "__mscript_pause",
+    "shading": "__mscript_shading", "deal": "__mscript_deal", "class": "__mscript_class",
+    "func2str": "__mscript_func2str", "str2func": "__mscript_str2func", "isstruct": "__mscript_isstruct",
+    "more": "__mscript_format", "beep": "__mscript_clc", "commandwindow": "__mscript_clc",
+    "range": "__mscript_range_of", "inputname": "__mscript_inputname", "gca": "__mscript_gca",
+    "gcf": "__mscript_gcf", "set": "__mscript_graphics_set", "keys": "__mscript_keys",
+    "values": "__mscript_values", "isKey": "__mscript_isKey", "remove": "__mscript_remove",
+    "timeit": "__mscript_timeit", "celldisp": "__mscript_celldisp", "lastwarn": "__mscript_lastwarn",
+    "exist": "__mscript_exist", "display": "__mscript_display", "disp": "__mscript_disp",
+}
+# Commands that return one-dimensional arrays, which scripts treat as row vectors.
+_ROW_RESULTS = frozenset({"linspace", "logspace", "randperm", "primes", "histcounts"})
+_LANGUAGE_NARGOUT = {"deal", "lastwarn"}
+# Functions whose first text argument is data: a literal stays a character array there, while
+# later literals are options and become Python strings.
+_CHAR_FIRST = frozenset("""
+    length numel size isempty ndims double single int8 int16 int32 int64 uint8 uint16 uint32 uint64
+    logical fliplr flipud flip rot90 ischar isstring upper lower strtrim deblank strsplit strjoin
+    regexp regexpi regexprep strrep strfind strtok sprintf num2cell cellstr repmat reshape sort unique
+    ismember setdiff union intersect isspace isletter isstrprop abs sum disp strncmp strncmpi
+    circshift isrow iscolumn isvector isscalar
+""".split())
+# Functions whose text arguments are all data.
+_CHAR_ALL = frozenset("struct strcat strvcat horzcat vertcat cat char cell2struct cellstr".split())
+_UNTRANSLATABLE = frozenset(("eval", "evalin", "evalc", "assignin", "input",
+                             "keyboard", "dbstop"))
+# Property names that graphics commands accept as keywords.
+_PROPERTY_NAMES = {name.lower(): name for name in """
+    Color LineWidth MarkerSize LineStyle Marker MarkerFaceColor MarkerEdgeColor DisplayName FontSize
+    FontWeight Location FaceColor EdgeColor FaceAlpha EdgeAlpha BarWidth BaseValue Alpha Orientation
+    Normalization NumBins BinWidth BinEdges LevelList ShowText Interpreter HorizontalAlignment
+    VerticalAlignment Rotation Visible AlignVertexCenters MarkerIndices
+""".split()}
+_NO_ECHO = frozenset("""
+    disp display fprintf print printf rng clear close clf figure hold grid axis title xlabel ylabel
+    zlabel legend subplot colorbar colormap view xlim ylim zlim plot plot3 surf mesh contour contourf
+    scatter scatter3 bar barh histogram stairs stem area errorbar semilogx semilogy loglog imagesc
+    sgtitle tiledlayout nexttile xline yline exportgraphics savefig saveas cd addpath rmpath
+    save load savemat loadmat help syms writetable writematrix mkdir delete set
+""".split())
+_PYTHON_RESERVED = frozenset(keyword.kwlist) | {"locals", "globals", "print", "char"}
+
+
+def _python_name(name):
+    return name + "_" if name in _PYTHON_RESERVED else name
+
+
+def _number(text):
+    """Untyped numeric literals are doubles, even without a decimal point."""
+    imaginary = text.endswith(("i", "j"))
+    digits = text[:-1] if imaginary else text
+    if digits[:2].lower() == "0x":
+        digits = f"{float(int(digits, 16))!r}"
+    digits = digits.replace("d", "e").replace("D", "e")
+    if digits.isdecimal():
+        digits += ".0"
+    elif digits.endswith("."):
+        digits += "0"
+    return digits + "j" if imaginary else digits
+
+
+@lru_cache(maxsize=1)
+def _catalog_signatures():
+    from . import catalog
+    from .plots import PlotStore
+
+    functions = dict(catalog.numeric_functions())
+    graphics = PlotStore().commands()
+    functions.update(graphics)
+    return functions, frozenset(graphics)
+
+
+def _signature_of(name):
+    functions, _ = _catalog_signatures()
+    function = functions.get(name)
+    if function is None:
+        return None
+    try:
+        return signature(function)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_graphics(name):
+    return name in _catalog_signatures()[1]
+
+
+# ======================================================================= units
+
+@dataclass
+class _Unit:
+    filename: str
+    statements: list
+    functions: list
+    script: bool
+    names: dict = field(default_factory=dict)  # function name -> Python name
+    primary: Optional[str] = None
+    comments: dict = field(default_factory=dict)
+
+
+def _parse(source, filename):
+    normalized = source.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
+    for number, line in enumerate(normalized.split("\n"), 1):
+        if "\x00" in line:
+            raise MScriptImportError(filename, number, line.index("\x00") + 1, "Unexpected NUL character")
+    lexer = _Lexer(normalized, filename)
+    tokens = lexer.run()
+    parser = _Parser(tokens, filename)
+    try:
+        statements, functions = parser.parse_file()
+    except RecursionError:
+        raise MScriptImportError(filename, parser.token.line, parser.token.col,
+                                 "Expression is nested too deeply") from None
+    significant = [s for s in statements]
+    script = bool(significant) or not functions
+    unit = _Unit(filename, statements, functions, script, comments=lexer.comments)
+    return unit, lexer.comments, len(normalized.split("\n"))
+
+
+def _all_functions(functions):
+    for function in functions:
+        yield function
+        yield from _all_functions(function.functions)
+
+
+# ======================================================================= generator
+
+@dataclass
+class _Entry:
+    line: int
+    depth: int
+    text: str
+    kind: str  # simple, header, pass
+
+
+class _Scope:
+    def __init__(self, generator, unit, function=None, parent=None):
+        self.generator = generator
+        self.unit = unit
+        self.function = function
+        self.parent = parent
+        if function is not None:
+            names, mutated = _assigned(function.body)
+            params = [p for p in function.params if p != "~"]
+            self.variables = names | set(params) | set(function.outputs)
+            self.mutated = mutated
+            self.params = params
+            self.persistent = {name for s in _walk_statements(function.body)
+                               if isinstance(s, _Declare) and s.keyword == "persistent" for name in s.names}
+            self.globals = {name for s in _walk_statements(function.body)
+                            if isinstance(s, _Declare) and s.keyword == "global" for name in s.names}
+        else:
+            names, mutated = _assigned(unit.statements)
+            self.variables = names
+            self.mutated = mutated
+            self.params = []
+            self.persistent = set()
+            self.globals = set()
+        if parent is not None:
+            self.variables |= parent.variables
+        self.switches = 0
+
+    def python(self, name):
+        if name in self.persistent:
+            return f"__mscript_persistent_{self.function.name}_{name}"
+        return _python_name(name)
+
+
+class _Generator:
+    def __init__(self, units, filename, available, comments):
+        self.units = units
+        self.filename = filename
+        self.available = available
+        self.comments = comments
+        self.entries = []
+        self.signatures = {}
+        self.notes = []
+        self.functions = {}  # Python name -> _Function, for every translated function
+
+    def error(self, node, message, unit=None):
+        filename = (unit or self.current_unit).filename
+        raise MScriptImportError(filename, node.line, node.col, message)
+
+    # ------------------------------------------------------------ entries
+
+    def emit(self, line, depth, text, kind="simple"):
+        if self.notes and kind == "simple":
+            text += f"  # Not supported, left out: {', '.join(self.notes)}"
+            self.notes = []
+        self.entries.append(_Entry(line, depth, text, kind))
+
+    # ------------------------------------------------------------ functions and names
+
+    def callee(self, scope, name):
+        """How a non-variable name is called: (kind, python name)."""
+        unit = scope.unit
+        if name in unit.names:
+            return "local", unit.names[name]
+        for other in self.units:
+            if other.primary == name:
+                return "local", other.names[name]
+        if name == "size":
+            return "size", "size"
+        if name in _LANGUAGE:
+            return "language", _LANGUAGE[name]
+        if name in _CONSTANT_CALLS:
+            return "catalog", name if name not in ("inf", "nan") else {"inf": "Inf", "nan": "NaN"}[name]
+        if name in self.available:
+            return "catalog", name
+        return None, name
+
+    def local_function(self, python):
+        return self.functions.get(python)
+
+    # ------------------------------------------------------------ expressions
+
+    def text(self, node, as_str):
+        return repr(node.value) if node.double or as_str else f"char({node.value!r})"
+
+    def expression(self, node, scope, *, as_str=False, ends=None, listed=False):
+        """Python source for an expression. ``ends`` holds (target, position, count) for ``end``."""
+        method = getattr(self, "expr_" + type(node).__name__.lstrip("_"))
+        return method(node, scope, as_str=as_str, ends=ends, listed=listed)
+
+    def expr_Num(self, node, scope, **_):
+        return _number(node.text)
+
+    def expr_Str(self, node, scope, as_str=False, **_):
+        if not node.double and not as_str and "char" in scope.variables:
+            return f"__mscript_char({node.value!r})"
+        return self.text(node, as_str)
+
+    def expr_Name(self, node, scope, **_):
+        name = node.name
+        if name in scope.variables:
+            return scope.python(name)
+        if name in ("i", "j"):
+            return "1j"
+        if name in _CONSTANTS and name in ("true", "false"):
+            return _CONSTANTS[name]
+        kind, python = self.callee(scope, name)
+        if kind is None:
+            if name in ("nargin", "nargout") and scope.function is not None:
+                if name == "nargin":
+                    scope.uses_nargin = True
+                    return "nargin"
+                scope.uses_nargout = True
+                return "nargout"
+            self.error(node, f"Unknown variable {name!r}; define it before using it")
+        return self.call(node, scope, name, [], 1)
+
+    def expr_End(self, node, scope, ends=None, **_):
+        if not ends:
+            self.error(node, "'end' is only valid inside an index")
+        target, position, count = ends
+        return f"__mscript_end({target}, {position}, {count})"
+
+    def expr_Colon(self, node, scope, **_):
+        return "__mscript_colon"
+
+    def expr_Ignore(self, node, scope, **_):
+        self.error(node, "'~' is only valid in an output list")
+
+    def operand(self, node, scope, ends):
+        return self.expression(node, scope, ends=ends)
+
+    @staticmethod
+    def is_number(node, nonzero=False):
+        if isinstance(node, _Unary) and node.op in "+-":
+            node = node.operand
+        if not isinstance(node, _Num):
+            return False
+        if nonzero:
+            try:
+                return complex(_number(node.text)) != 0
+            except ValueError:
+                return False
+        return True
+
+    def expr_Binary(self, node, scope, ends=None, **_):
+        op = node.op
+        if op in ("&&", "||"):
+            return self.condition(node, scope, ends)
+        left = self.operand(node.left, scope, ends)
+        right = self.operand(node.right, scope, ends)
+        if op in ("+", "-"):
+            return f"({left} {op} {right})"
+        if op == ".*":
+            return f"({left} * {right})"
+        if op == "*":
+            if self.is_number(node.left) or self.is_number(node.right):
+                return f"({left} * {right})"
+            return f"__mscript_mtimes({left}, {right})"
+        if op in ("/", "./"):
+            if self.is_number(node.right, nonzero=True):
+                return f"({left} / {right})"
+            return f"__mscript_{'mrdivide' if op == '/' else 'rdivide'}({left}, {right})"
+        if op == "\\":
+            return f"__mscript_mldivide({left}, {right})"
+        if op == ".\\":
+            return f"__mscript_ldivide({left}, {right})"
+        if op == "^":
+            return f"__mscript_mpower({left}, {right})"
+        if op == ".^":
+            return f"__mscript_power({left}, {right})"
+        if op in ("==", "<", "<=", ">", ">="):
+            return f"({left} {op} {right})"
+        if op in ("~=", "!="):
+            return f"({left} != {right})"
+        if op == "&":
+            return f"__mscript_and({left}, {right})"
+        if op == "|":
+            return f"__mscript_or({left}, {right})"
+        self.error(node, f"Unsupported operator {op!r}")
+
+    def condition(self, node, scope, ends=None):
+        """A Python truth value for ``if``, ``while``, ``&&`` and ``||``."""
+        if isinstance(node, _Binary) and node.op in ("&&", "||"):
+            word = "and" if node.op == "&&" else "or"
+            return f"({self.condition(node.left, scope, ends)} {word} {self.condition(node.right, scope, ends)})"
+        if isinstance(node, _Unary) and node.op == "~":
+            return f"(not {self.condition(node.operand, scope, ends)})"
+        return f"__mscript_true({self.expression(node, scope, ends=ends)})"
+
+    def expr_Unary(self, node, scope, ends=None, **_):
+        operand = self.operand(node.operand, scope, ends)
+        if node.op == "+":
+            return operand
+        if node.op == "-":
+            if isinstance(node.operand, _Num):
+                return f"(-{operand})"
+            if isinstance(node.operand, _Binary) and node.operand.op in (
+                    "==", "~=", "!=", "<", "<=", ">", ">=", "&", "|", "&&", "||") \
+                    or isinstance(node.operand, _Unary) and node.operand.op == "~":
+                return f"__mscript_uminus({operand})"
+            return f"(-{operand})"
+        return f"__mscript_not({operand})"
+
+    def expr_Transpose(self, node, scope, ends=None, **_):
+        operand = self.operand(node.operand, scope, ends)
+        return f"__mscript_transpose({operand})" if node.conjugate else f"__mscript_transpose({operand}, False)"
+
+    def expr_Range(self, node, scope, ends=None, **_):
+        start = self.operand(node.start, scope, ends)
+        step = "1.0" if node.step is None else self.operand(node.step, scope, ends)
+        stop = self.operand(node.stop, scope, ends)
+        return f"__mscript_range({start}, {step}, {stop})"
+
+    def expr_Matrix(self, node, scope, ends=None, **_):
+        if not node.rows:
+            return "__mscript_cell()" if node.cell else "__mscript_matrix()"
+        if not node.cell and all(self.is_number(item) for row in node.rows for item in row) \
+                and len({len(row) for row in node.rows}) == 1:
+            rows = ", ".join("[" + ", ".join(self.expression(item, scope) for item in row) + "]"
+                             for row in node.rows)
+            return f"__mscript_array([{rows}])"
+        rows = ", ".join("[" + ", ".join(self.expression(item, scope, ends=ends, listed=True) for item in row) + "]"
+                         for row in node.rows)
+        return f"__mscript_{'cell' if node.cell else 'matrix'}({rows})"
+
+    def expr_Anonymous(self, node, scope, **_):
+        inner = _Scope(self, scope.unit, None, scope)
+        inner.variables = scope.variables | {p for p in node.params if p != "~"}
+        inner.mutated = set()
+        inner.persistent = scope.persistent
+        inner.function = scope.function
+        params = []
+        for k, param in enumerate(node.params):
+            params.append(f"__mscript_unused{k}" if param == "~" else _python_name(param))
+        body = self.expression(node.body, inner)
+        return f"(lambda {', '.join(params)}: {body})" if params else f"(lambda: {body})"
+
+    def expr_Handle(self, node, scope, **_):
+        if node.name in scope.variables:
+            return scope.python(node.name)
+        kind, python = self.callee(scope, node.name)
+        if kind is None:
+            self.error(node, f"Unknown function {node.name!r}")
+        if kind == "size":
+            return "__mscript_size"
+        if node.name in ("inf", "nan"):
+            return python
+        return python
+
+    def index_args(self, node, scope, target, ends_outer):
+        count = len(node.args)
+        parts = []
+        for position, arg in enumerate(node.args):
+            parts.append(self.expression(arg, scope, ends=(target, position, count)))
+        return parts
+
+    def expr_Index(self, node, scope, ends=None, listed=False, **_):
+        target_node = node.target
+        if _is_package(target_node, scope, "containers", "Map"):
+            sources = self.arguments(node.args, scope, as_str=False, ends=ends)
+            return f"__mscript_Map({', '.join(sources)})"
+        if isinstance(target_node, _Name) and target_node.name not in scope.variables:
+            if node.brace:
+                self.error(node, f"Unknown variable {target_node.name!r}; define it before using it")
+            return self.call(target_node, scope, target_node.name, node.args, 1, ends=ends)
+        target = self.expression(target_node, scope, ends=ends)
+        args = self.index_args(node, scope, target, ends)
+        if node.brace:
+            if listed and any(isinstance(a, (_Colon, _Range)) for a in node.args):
+                return f"*__mscript_braces({', '.join([target, *args])})"
+            return f"__mscript_brace({', '.join([target, *args])})"
+        return f"__mscript_index({', '.join([target, *args])})"
+
+    def expr_Field(self, node, scope, ends=None, listed=False, **_):
+        if _is_package(node, scope, "containers", "Map"):
+            return "__mscript_Map()"
+        target = self.expression(node.target, scope, ends=ends)
+        name = repr(node.name) if node.dynamic is None else self.expression(node.dynamic, scope, ends=ends)
+        if listed:
+            return f"*__mscript_fields({target}, {name})"
+        return f"__mscript_field({target}, {name})"
+
+    # ------------------------------------------------------------ calls
+
+    def arguments(self, args, scope, *, as_str, ends):
+        """Argument sources; comma-separated lists (``c{:}``) expand with a star."""
+        return [self.expression(arg, scope, as_str=as_str and isinstance(arg, _Str), ends=ends,
+                                listed=isinstance(arg, _Index) and arg.brace)
+                for arg in args]
+
+    def call(self, node, scope, name, args, nargout, ends=None):
+        kind, python = self.callee(scope, name)
+        if kind is None:
+            if name in ("nargin", "nargout") and scope.function is not None and not args:
+                return self.expr_Name(node, scope)
+            self.error(node, f"Unknown function {name!r}")
+        if any(isinstance(a, _Colon) for a in args):
+            self.error(node, f"':' is not a valid argument of {name!r}")
+        if kind == "local":
+            function = self.local_function(python)
+            sources = self.arguments(args, scope, as_str=False, ends=ends)
+            if function is not None and nargout != 1 and _takes_nargout(function):
+                sources.append(f"nargout={nargout}")
+            if function is not None and _uses_inputname(function):
+                names = [repr(a.name) if isinstance(a, _Name) and a.name in scope.variables else "''"
+                         for a in args]
+                sources.append(f"__mscript_names=({', '.join(names)}{',' if len(names) == 1 else ''})")
+            result = f"{python}({', '.join(sources)})"
+            if nargout >= 2 and function is not None and not _takes_nargout(function):
+                return f"__mscript_outputs({result}, {nargout})"
+            return result
+        if kind == "size":
+            sources = self.arguments(args, scope, as_str=False, ends=ends)
+            if nargout >= 2:
+                return f"__mscript_size({', '.join(sources)}, nargout={nargout})"
+            return f"__mscript_size({', '.join(sources)})"
+        if kind == "language":
+            sources = self.arguments(args, scope, as_str=name in ("set",), ends=ends)
+            if name == "inputname":
+                if scope.function is None:
+                    self.error(node, "'inputname' is only valid in a function")
+                sources.insert(0, "__mscript_names")
+            elif name == "exist":
+                sources.insert(0, "locals()")
+            elif name in ("display", "celldisp") and len(args) == 1:
+                label = args[0].name if isinstance(args[0], _Name) else "ans"
+                sources.append(repr(label))
+            if name in _LANGUAGE_NARGOUT and nargout != 1:
+                sources.append(f"nargout={nargout}")
+            return f"{python}({', '.join(sources)})"
+        # A command of the session.
+        if name in _CONSTANT_CALLS and not args:
+            return _CONSTANTS[name]
+        graphics = _is_graphics(name)
+        if name in _CHAR_ALL:
+            sources = self.arguments(args, scope, as_str=False, ends=ends)
+        elif name in _CHAR_FIRST:
+            sources = self.arguments(args[:1], scope, as_str=False, ends=ends) \
+                + self.arguments(args[1:], scope, as_str=True, ends=ends)
+        else:
+            sources = self.arguments(args, scope, as_str=True, ends=ends)
+        declared = _signature_of(name)
+        keywords = []
+        if declared is not None:
+            # An empty [] for an optional parameter means "use the default".
+            positional = [p for p in declared.parameters.values()
+                          if p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)]
+            for k, a in enumerate(args):
+                if k and k < len(positional) and positional[k].default is None and isinstance(a, _Matrix) \
+                        and not a.cell and not any(a.rows):
+                    sources[k] = "None"
+            sources, keywords = self.keyword_arguments(args, sources, declared, graphics)
+        if graphics and nargout == 1 and name not in ("gca", "gcf"):
+            return f"__mscript_graphics({', '.join([python, *sources, *keywords])})"
+        if declared is not None and "nargout" in declared.parameters:
+            if nargout >= 2 or declared.parameters["nargout"].default not in (1, None, Parameter.empty):
+                keywords.append(f"nargout={nargout}")
+            result = f"{python}({', '.join(sources + keywords)})"
+        else:
+            result = f"{python}({', '.join(sources + keywords)})"
+            if nargout >= 2:
+                result = f"__mscript_outputs({result}, {nargout})"
+        if name in _ROW_RESULTS and nargout == 1:
+            result = f"__mscript_row({result})"
+        return result
+
+    def keyword_arguments(self, args, sources, declared, graphics):
+        """Turn trailing ``'Name', value`` pairs into keyword arguments when the command takes them."""
+        parameters = declared.parameters
+        keyword_only = {n.lower(): n for n, p in parameters.items() if p.kind == Parameter.KEYWORD_ONLY}
+        variadic = any(p.kind == Parameter.VAR_KEYWORD for p in parameters.values())
+        required = sum(1 for p in parameters.values()
+                       if p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+                       and p.default is Parameter.empty)
+        keywords = []
+        count = len(args)
+        while count - 2 >= required:
+            key = args[count - 2]
+            if not isinstance(key, _Str) or not key.value.isidentifier():
+                break
+            lowered = key.value.lower()
+            prefixed = [n for n in keyword_only if len(lowered) >= 3 and n.startswith(lowered)]
+            if lowered in keyword_only:
+                python = keyword_only[lowered]
+            elif len(prefixed) == 1 and not graphics:
+                python = keyword_only[prefixed[0]]
+            elif variadic and graphics and lowered in _PROPERTY_NAMES:
+                python = _PROPERTY_NAMES[lowered]
+            elif graphics and key.value[:1].isupper() and len(key.value) > 1:
+                # A property the figures do not support: leave it out and say so in a comment.
+                self.notes.append(key.value)
+                count -= 2
+                continue
+            else:
+                break
+            value = sources[count - 1]
+            default = parameters[python].default if python in parameters else None
+            if isinstance(default, bool) and value in ("0.0", "1.0"):
+                value = str(value == "1.0")
+            keywords.insert(0, f"{python}={value}")
+            count -= 2
+        return sources[:count], keywords
+
+    # ------------------------------------------------------------ assignment
+
+    def path(self, node, scope):
+        """(root name, steps) of an assignment target; steps are Python sources."""
+        steps = []
+        while isinstance(node, (_Index, _Field)):
+            steps.append(node)
+            node = node.target
+        steps.reverse()
+        return node, steps
+
+    def assignment(self, target, value, scope, *, defined):
+        """Python statement that assigns ``value`` (Python source) to a target node."""
+        root, steps = self.path(target, scope)
+        if not isinstance(root, _Name):
+            self.error(target, "The left side of an assignment must be a variable")
+        name = scope.python(root.name)
+        if not steps:
+            return f"{name} = {value}"
+        current = name if root.name in defined else f"locals().get({name!r})"
+        sources = []
+        partial = current
+        for step in steps:
+            if isinstance(step, _Field):
+                source = repr(step.name) if step.dynamic is None else self.expression(step.dynamic, scope)
+                sources.append(source)
+                partial = f"__mscript_field({partial}, {source})"
+            else:
+                args = []
+                for position, arg in enumerate(step.args):
+                    args.append(self.expression(arg, scope, ends=(partial, position, len(step.args))))
+                if step.brace:
+                    sources.append("[" + ", ".join(args) + "]")
+                    partial = f"__mscript_brace({', '.join([partial, *args])})"
+                else:
+                    sources.append("(" + ", ".join(args) + ("," if len(args) == 1 else "") + ")")
+                    partial = f"__mscript_index({', '.join([partial, *args])})"
+        last = steps[-1]
+        if isinstance(last, _Index) and not last.brace and isinstance(value, _EmptyDelete):
+            if len(steps) == 1:
+                args = sources[0][1:-1].rstrip(",")
+                return f"{name} = __mscript_delete({current}, {args})"
+            self.error(target, "Deleting elements of a nested value is outside the supported .m subset")
+        if isinstance(value, _EmptyDelete):
+            value = "__mscript_matrix()"
+        return f"{name} = __mscript_set({current}, {value}, {', '.join(sources)})"
+
+    # ------------------------------------------------------------ statements
+
+    def block(self, statements, scope, depth, defined, end_line):
+        """Emit a block body; add ``pass`` when it has no statement."""
+        start = len(self.entries)
+        for statement in statements:
+            self.statement(statement, scope, depth, defined)
+        if not any(entry.kind != "comment" for entry in self.entries[start:]):
+            self.emit(end_line, depth, "pass", "pass")
+
+    def statement(self, node, scope, depth, defined):
+        method = getattr(self, "stmt_" + type(node).__name__.lstrip("_"))
+        method(node, scope, depth, defined)
+
+    def stmt_ExprStmt(self, node, scope, depth, defined):
+        expression = node.expr
+        if isinstance(expression, _Name) and expression.name in scope.variables:
+            if node.display:
+                self.emit(node.line, depth, f"__mscript_show({expression.name!r}, {scope.python(expression.name)})")
+            return
+        called = None
+        if isinstance(expression, _Name) and expression.name not in scope.variables \
+                and expression.name not in _CONSTANTS:
+            called = expression.name
+            source = self.call(expression, scope, called, [], 0)
+        elif isinstance(expression, _Index) and isinstance(expression.target, _Name) \
+                and expression.target.name not in scope.variables and not expression.brace:
+            called = expression.target.name
+            source = self.call(expression.target, scope, called, expression.args, 0)
+        if called is not None:
+            if called in ("clear", "clearvars") and not getattr(expression, "args", None):
+                if scope.function is None:
+                    self.emit(node.line, depth, "__mscript_clear(globals())")
+                return
+            kind, python = self.callee(scope, called)
+            function = self.local_function(python) if kind == "local" else None
+            if node.display and called not in _NO_ECHO and (kind == "catalog" or function is not None
+                                                             and function.outputs) and not _is_graphics(called):
+                source = f"__mscript_echo({source})"
+            self.emit(node.line, depth, source)
+            return
+        source = self.expression(expression, scope)
+        if node.display:
+            self.emit(node.line, depth, f"ans = {source}; __mscript_show('ans', ans)")
+            scope.variables.add("ans")
+            defined.add("ans")
+        else:
+            self.emit(node.line, depth, f"ans = {source}")
+            scope.variables.add("ans")
+            defined.add("ans")
+
+    def needs_copy(self, target, value, scope):
+        root = _root(target)
+        if not isinstance(root, _Name) or root is not target:
+            return False
+        fresh = (_Num, _Str, _Matrix, _Binary, _Unary, _Range, _Anonymous, _Handle)
+        if isinstance(value, _Name):
+            return value.name in scope.variables and (
+                value.name in scope.mutated or root.name in scope.mutated)
+        if isinstance(value, fresh):
+            return False
+        if isinstance(value, _Transpose):
+            return False
+        return root.name in scope.mutated
+
+    def stmt_Assign(self, node, scope, depth, defined):
+        if len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(node.value, _Matrix) and not node.value.rows and not node.value.cell \
+                    and isinstance(target, _Index) and not target.brace:
+                value = _EmptyDelete()
+            else:
+                value = self.expression(node.value, scope)
+                if self.needs_copy(target, node.value, scope):
+                    value = f"__mscript_copy({value})"
+            source = self.assignment(target, value, scope, defined=defined)
+            root = _root(target)
+            defined.add(root.name)
+            if node.display:
+                source += f"; __mscript_show({root.name!r}, {scope.python(root.name)})"
+            self.emit(node.line, depth, source)
+            return
+        count = len(node.targets)
+        value_node = node.value
+        if isinstance(value_node, _Index) and isinstance(value_node.target, _Name) \
+                and value_node.target.name not in scope.variables and not value_node.brace:
+            value = self.call(value_node.target, scope, value_node.target.name, value_node.args, count)
+        elif isinstance(value_node, _Name) and value_node.name not in scope.variables:
+            value = self.call(value_node, scope, value_node.name, [], count)
+        elif isinstance(value_node, _Index) and not value_node.brace:
+            target = self.expression(value_node.target, scope)
+            args = self.index_args(value_node, scope, target, None)
+            value = f"__mscript_call({', '.join([target, *args])}, nargout={count})"
+        elif isinstance(value_node, _Index) and value_node.brace:
+            target = self.expression(value_node.target, scope)
+            args = self.index_args(value_node, scope, target, None)
+            value = f"__mscript_outputs(__mscript_braces({', '.join([target, *args])}), {count})"
+        elif isinstance(value_node, _Field):
+            value = f"__mscript_outputs([{self.expression(value_node, scope, listed=True)}], {count})"
+        else:
+            self.error(node.value, "A multiple assignment needs a function call on the right side")
+        simple = all(isinstance(t, (_Name, _Ignore)) for t in node.targets)
+        names = [t.name if isinstance(t, _Name) else None for t in node.targets]
+        if simple:
+            pythons = [scope.python(n) if n is not None else "_" for n in names]
+            if len(set(p for p in pythons if p != "_")) == len([p for p in pythons if p != "_"]):
+                pythons = [p if p != "_" else f"__mscript_ignored{k}" for k, p in enumerate(pythons)]
+                parts = [f"{', '.join(pythons)} = {value}"]
+                for target in node.targets:
+                    if isinstance(target, _Name) and target.name in scope.mutated:
+                        python = scope.python(target.name)
+                        parts.append(f"{python} = __mscript_copy({python})")
+                for name in names:
+                    if name is not None:
+                        defined.add(name)
+                if node.display:
+                    parts += [f"__mscript_show({n!r}, {scope.python(n)})" for n in names if n is not None]
+                self.emit(node.line, depth, "; ".join(parts))
+                return
+        parts = [f"__mscript_values = {value}"]
+        for k, target in enumerate(node.targets):
+            if isinstance(target, _Ignore):
+                continue
+            parts.append(self.assignment(target, f"__mscript_values[{k}]", scope, defined=defined))
+            defined.add(_root(target).name)
+        if node.display:
+            parts += [f"__mscript_show({_root(t).name!r}, {scope.python(_root(t).name)})"
+                      for t in node.targets if not isinstance(t, _Ignore)]
+        self.emit(node.line, depth, "; ".join(parts))
+
+    def stmt_Command(self, node, scope, depth, defined):
+        name, words = node.name, list(node.words)
+        if name in ("clear", "clearvars"):
+            if scope.function is not None:
+                return
+            if not words or words[0] in ("all", "variables", "-all", "global"):
+                self.emit(node.line, depth, "__mscript_clear(globals())")
+                return
+        kind, python = self.callee(scope, name)
+        if kind is None:
+            self.error(node, f"Unknown function {name!r}")
+        if kind == "local":
+            sources = [f"char({word!r})" for word in words]
+        else:
+            sources = [repr(word) for word in words]
+        self.emit(node.line, depth, f"{python}({', '.join(sources)})")
+
+    def stmt_If(self, node, scope, depth, defined):
+        for k, (line, condition, body) in enumerate(node.clauses):
+            word = "if" if k == 0 else "elif"
+            self.emit(line, depth, f"{word} {self.condition(condition, scope)}:", "header")
+            next_line = node.clauses[k + 1][0] if k + 1 < len(node.clauses) else (
+                node.else_line if node.orelse is not None else node.end_line)
+            self.block(body, scope, depth + 1, set(defined), next_line)
+        if node.orelse is not None:
+            self.emit(node.else_line, depth, "else:", "header")
+            self.block(node.orelse, scope, depth + 1, set(defined), node.end_line)
+
+    def stmt_For(self, node, scope, depth, defined):
+        iterable = node.iterable
+        if isinstance(iterable, _Range):
+            start = self.expression(iterable.start, scope)
+            step = "1.0" if iterable.step is None else self.expression(iterable.step, scope)
+            stop = self.expression(iterable.stop, scope)
+            values = f"__mscript_for_range({start}, {step}, {stop})"
+        else:
+            values = f"__mscript_for_columns({self.expression(iterable, scope)})"
+        variable = node.variable
+        if isinstance(variable, _Name):
+            self.emit(node.line, depth, f"for {scope.python(variable.name)} in {values}:", "header")
+            inner = set(defined) | {variable.name}
+        else:
+            self.emit(node.line, depth, f"for __mscript_item in {values}:", "header")
+            inner = set(defined)
+            self.emit(node.line, depth + 1, self.assignment(variable, "__mscript_item", scope, defined=inner))
+        self.block(node.body, scope, depth + 1, inner, node.end_line)
+
+    def stmt_While(self, node, scope, depth, defined):
+        self.emit(node.line, depth, f"while {self.condition(node.condition, scope)}:", "header")
+        self.block(node.body, scope, depth + 1, set(defined), node.end_line)
+
+    def stmt_Switch(self, node, scope, depth, defined):
+        scope.switches += 1
+        subject = f"__mscript_switch{scope.switches}"
+        self.emit(node.line, depth, f"{subject} = {self.expression(node.subject, scope)}")
+        for k, (line, value, body) in enumerate(node.cases):
+            word = "if" if k == 0 else "elif"
+            self.emit(line, depth, f"{word} __mscript_case({subject}, {self.expression(value, scope)}):", "header")
+            following = node.cases[k + 1][0] if k + 1 < len(node.cases) else (
+                node.otherwise[0] if node.otherwise else node.end_line)
+            self.block(body, scope, depth + 1, set(defined), following)
+        if node.otherwise is not None:
+            line, body = node.otherwise
+            if node.cases:
+                self.emit(line, depth, "else:", "header")
+                self.block(body, scope, depth + 1, set(defined), node.end_line)
+            else:
+                self.emit(line, depth, "if True:", "header")
+                self.block(body, scope, depth + 1, set(defined), node.end_line)
+
+    def stmt_Try(self, node, scope, depth, defined):
+        self.emit(node.line, depth, "try:", "header")
+        self.block(node.body, scope, depth + 1, set(defined), node.catch_line or node.end_line)
+        if node.identifier:
+            name = scope.python(node.identifier)
+            self.emit(node.catch_line, depth, f"except Exception as {name}:", "header")
+        else:
+            self.emit(node.catch_line or node.end_line, depth, "except Exception:", "header")
+        inner = set(defined) | ({node.identifier} if node.identifier else set())
+        self.block(node.handler, scope, depth + 1, inner, node.end_line)
+
+    def stmt_Simple(self, node, scope, depth, defined):
+        if node.keyword != "return":
+            self.emit(node.line, depth, node.keyword)
+            return
+        if scope.function is None:
+            self.error(node, "'return' in a script is outside the supported .m subset")
+        self.emit(node.line, depth, self.return_statement(scope))
+
+    def stmt_Declare(self, node, scope, depth, defined):
+        if node.keyword == "global":
+            if scope.function is None:
+                return
+            names = [scope.python(n) for n in node.names]
+            parts = ["global " + ", ".join(names)]
+            parts += [f"{n} = __mscript_stored(globals(), {n!r})" for n in names]
+            self.emit(node.line, depth, "; ".join(parts))
+            defined.update(node.names)
+            return
+        if scope.function is None:
+            self.error(node, "'persistent' is only valid in a function")
+        names = [scope.python(n) for n in node.names]
+        parts = ["global " + ", ".join(names)]
+        parts += [f"{n} = __mscript_stored(globals(), {n!r})" for n in names]
+        self.emit(node.line, depth, "; ".join(parts))
+        defined.update(node.names)
+
+    def stmt_Function(self, node, scope, depth, defined):
+        # Nested functions are generated with the other functions of the file.
+        return
+
+    # ------------------------------------------------------------ functions
+
+    def return_statement(self, scope):
+        function = scope.function
+        outputs = function.outputs
+        if not outputs:
+            return "return"
+        if len(outputs) == 1 and outputs[0] != "varargout" and not _takes_nargout(function):
+            name = outputs[0]
+            return f"return {scope.python(name)}" if name in scope.definitely_assigned_outputs \
+                else f"return locals().get({scope.python(name)!r})"
+        names = ", ".join(repr(scope.python(o)) if o != "varargout" else "'varargout'" for o in outputs)
+        return f"return __mscript_return(nargout, locals(), {names})"
+
+    def function(self, node, unit, python, depth=0):
+        scope = _Scope(self, unit, node)
+        scope.uses_nargin = any(_mentions(s, "nargin") for s in node.body)
+        scope.uses_nargout = any(_mentions(s, "nargout") for s in node.body)
+        defaults = scope.uses_nargin or any(_mentions(s, "exist") for s in node.body) or python in self.short_calls
+        params = []
+        for k, param in enumerate(node.params):
+            if param == "varargin" and k == len(node.params) - 1:
+                params.append("*varargin")
+                continue
+            name = f"__mscript_unused{k}" if param == "~" else scope.python(param)
+            params.append(f"{name}=None" if defaults else name)
+        keywords = []
+        if _takes_nargout(node):
+            keywords.append("nargout=1")
+        if _uses_inputname(node):
+            keywords.append("__mscript_names=()")
+        if keywords:
+            if "*varargin" not in params:
+                params.append("*")
+            params.extend(keywords)
+        self.emit(node.line, depth, f"def {python}({', '.join(params)}):", "header")
+        prologue = []
+        if "varargin" in node.params:
+            prologue.append("varargin = __mscript_varargin(varargin)")
+        if scope.uses_nargin:
+            named = [scope.python(p) for p in node.params if p not in ("~", "varargin")]
+            extra = " + len(varargin)" if "varargin" in node.params else ""
+            prologue.append(f"nargin = __mscript_nargin({', '.join(named)}){extra}")
+        for param in node.params:
+            if param in scope.mutated and param != "varargin":
+                prologue.append(f"{scope.python(param)} = __mscript_copy({scope.python(param)})")
+        top_level, _ = _assigned_top(node.body)
+        scope.definitely_assigned_outputs = top_level
+        defined = {p for p in node.params if p != "~"}
+        body_start = len(self.entries)
+        if prologue:
+            self.emit(node.line + 1, depth + 1, "; ".join(prologue))
+        for statement in node.body:
+            self.statement(statement, scope, depth + 1, defined)
+        if node.outputs:
+            self.emit(node.end_line, depth + 1, self.return_statement(scope))
+        elif not any(entry.kind != "comment" for entry in self.entries[body_start:]):
+            self.emit(node.end_line, depth + 1, "pass", "pass")
+        return scope
+
+    # ------------------------------------------------------------ layout
+
+    def layout(self, entries, comments, first_line=1, total_lines=None):
+        """Place entries on output lines, keeping source lines where possible."""
+        lines = {}  # output line -> (depth, [texts], kind)
+        placed_from = {}  # source line -> output line
+        current = first_line - 1
+        pending = sorted(comments.items())
+        comment_index = 0
+
+        def flush(until, depth):
+            nonlocal current, comment_index
+            while comment_index < len(pending) and pending[comment_index][0] <= until:
+                line, (text, standalone) = pending[comment_index]
+                comment_index += 1
+                if line in placed_from and not standalone:
+                    out = placed_from[line]
+                    entry = lines[out]
+                    entry[1].append(f"  #{text}")
+                    continue
+                target = max(line, current + 1)
+                lines[target] = [depth, [f"#{text}"], "comment"]
+                current = target
+
+        for entry in entries:
+            flush(entry.line - 1, entry.depth)
+            previous = lines.get(current)
+            joinable = (entry.kind == "simple" and previous is not None and previous[2] == "simple"
+                        and previous[0] == entry.depth and entry.line <= current
+                        and not any(part.startswith("  #") for part in previous[1]))
+            if joinable:
+                previous[1].append("; " + entry.text)
+                placed_from.setdefault(entry.line, current)
+            else:
+                target = max(entry.line, current + 1)
+                lines[target] = [entry.depth, [entry.text], entry.kind]
+                placed_from.setdefault(entry.line, target)
+                current = target
+            flush(entry.line, entry.depth)
+        last_depth = lines[current][0] if current in lines else 0
+        flush(float("inf"), last_depth)
+        if total_lines is not None:
+            current = max(current, total_lines)
+        output = []
+        for number in range(first_line, current + 1):
+            item = lines.get(number)
+            if item is None:
+                output.append("")
+            else:
+                depth, parts, _ = item
+                output.append("    " * depth + "".join(parts))
+        return output
+
+
+class _EmptyDelete:
+    """The ``[]`` of a deletion such as ``x(2) = []``."""
+
+
+def _is_package(node, scope, package, name):
+    return isinstance(node, _Field) and node.name == name and isinstance(node.target, _Name) \
+        and node.target.name == package and package not in scope.variables
+
+
+def _dotted(node):
+    parts = []
+    while isinstance(node, _Field) and node.name is not None:
+        parts.append(node.name)
+        node = node.target
+    if isinstance(node, _Name):
+        parts.append(node.name)
+    return ".".join(reversed(parts))
+
+
+def _takes_nargout(function):
+    return len(function.outputs) > 1 or "varargout" in function.outputs or any(
+        _mentions(s, "nargout") for s in function.body)
+
+
+def _uses_inputname(function):
+    return any(_mentions(s, "inputname") for s in function.body)
+
+
+def _mentions(statement, name):
+    for item in _walk_statements([statement]):
+        if isinstance(item, _Command) and item.name == name:
+            return True
+        for expression in _expressions(item):
+            if _mentions_expression(expression, name):
+                return True
+    return False
+
+
+def _mentions_expression(node, name):
+    if isinstance(node, _Name) and node.name == name:
+        return True
+    return any(_mentions_expression(child, name) for child in _children(node))
+
+
+def _assigned_top(statements):
+    names = set()
+    for statement in statements:
+        if isinstance(statement, _Assign):
+            for target in statement.targets:
+                root = _root(target)
+                if isinstance(root, _Name):
+                    names.add(root.name)
+    return names, None
+
+
+# ======================================================================= translation
+
+_SUPPORTED_FUNCTIONS = frozenset(_LANGUAGE) | _CONSTANT_CALLS | {"size"}
 # Session commands that exist only as methods of a running session (see Session.commands).
 _SESSION_COMMANDS = frozenset("""
     clear cd pwd addpath rmpath path genpath which save load savemat loadmat help syms
@@ -437,7 +2250,8 @@ def _function_report(functions):
     advice = []
     if missing:
         advice.append("Replace the missing functions with available commands (search them in Help), "
-                      "or, if they are your own functions from other files, provide them as Python functions.")
+                      "or, if they are your own functions from other files, place their .m files next to "
+                      "the script or provide them as Python functions.")
     if untranslated:
         advice.append("Remove the untranslatable calls before importing and add them to the generated "
                       "Python afterwards, where every PyCalcura Studio command can be called directly.")
@@ -455,359 +2269,305 @@ def _default_available():
         | StudioRegistry().commands().keys() | _SESSION_COMMANDS
 
 
-def _statement_starts(tokens):
-    """Indices of tokens that begin a statement: the first token and those after a top-level ',' or ';'."""
-    depth = 0
-    starts = [0]
-    for index, token in enumerate(tokens):
-        if token.text in {"(", "[", "{"}:
-            depth += 1
-        elif token.text in {")", "]", "}"}:
-            depth = max(0, depth - 1)
-        elif token.text in {",", ";"} and depth == 0:
-            starts.append(index + 1)
-    return set(starts)
+def _unit_uses(unit):
+    """(name, line, column, called) of every name used like a function in a unit."""
+    found = []
+    if unit.statements:
+        variables, _ = _assigned(unit.statements)
+        _uses(unit.statements, variables, found)
+    for function in _all_functions(unit.functions):
+        names, _ = _assigned(function.body)
+        variables = names | {p for p in function.params} | set(function.outputs) | {"nargin", "nargout"}
+        _uses(function.body, variables, found)
+    return found
 
 
-def _function_uses(lines):
-    """Map each name used like a function call to its first column and lines, ignoring names the script defines.
+def file_resolver(path):
+    """A resolver for .m files in the folder of ``path`` (used to import a script's own functions)."""
+    from pathlib import Path
 
-    A script defines a name by assigning it (``x = ...``, ``[a, b] = ...``, ``for k = ...``), by declaring it
-    (``global``/``persistent``) or in a ``function`` line (name, inputs and outputs).
-    """
-    defined = set()
-    scanned = []
-    for line in lines:
-        tokens, _ = _tokens(line)
-        if any(token.text == "..." for token in tokens):
-            tokens = tokens[:next(i for i, token in enumerate(tokens) if token.text == "...")]
-            tokens.append(_Token("end", "", len(line), len(line)))
-        scanned.append(tokens)
-        names = [token for token in tokens if token.kind == "name"]
-        if names and names[0].text in {"function", "global", "persistent"}:
-            defined.update(token.text for token in names[1:])
-            continue
-        for index, token in enumerate(tokens[:-1]):
-            following = tokens[index + 1]
-            if token.kind == "name" and following.text == "=" and tokens[index + 2].text != "=" and (
-                index == 0 or tokens[index - 1].text != "="
-            ):
-                defined.add(token.text)
-        # Outputs of a multiple assignment: [a, b] = ...
-        for index, token in enumerate(tokens):
-            if token.text == "]" and tokens[index + 1].text == "=" and tokens[index + 2].text != "=":
-                opening = max((i for i in range(index) if tokens[i].text == "["), default=None)
-                if opening is not None:
-                    defined.update(t.text for t in tokens[opening:index] if t.kind == "name")
-    uses = {}
-    for number, tokens in enumerate(scanned, 1):
-        names = [token for token in tokens if token.kind == "name"]
-        if names and names[0].text in {"function", "global", "persistent"}:
-            continue
-        starts = _statement_starts(tokens)
-        literal = False  # inside the text arguments of command syntax
-        for index, token in enumerate(tokens):
-            if index in starts:
-                literal = False
-            name = token.text
-            if literal or token.kind != "name" or name in _M_KEYWORDS:
-                continue
-            following = tokens[index + 1]
-            command = index in starts and name not in defined and (
-                following.kind == "end" or following.text in {";", ","} or (
-                    following.kind in {"name", "number", "text"} and following.start > token.end
-                    and tokens[index + 2].text != "="
-                )
-            )
-            if command and following.kind != "end" and following.text not in {";", ","}:
-                # Command syntax such as "format long" or "axis equal": the arguments are text.
-                literal = True
-            if name in defined or name in _CONSTANTS:
-                continue
-            previous = tokens[index - 1] if index else None
-            if previous is not None and previous.kind == "invalid" and previous.text != "@" \
-                    and previous.end == token.start:
-                continue  # field or method after ".", or the tail of a name the importer cannot read
-            called = command or following.text == "(" or previous is not None and previous.text == "@"
-            uses.setdefault(name, [token.start + 1, [], called])
-            entry = uses[name]
-            entry[2] = entry[2] or called
-            if not entry[1] or entry[1][-1] != number:
-                entry[1].append(number)
-    return {name: (column, numbers, called) for name, (column, numbers, called) in uses.items()}
+    folder = Path(path).resolve().parent
+
+    def resolve(name):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
+            return None
+        candidate = folder / f"{name}.m"
+        if candidate.is_file():
+            return str(candidate), candidate.read_text(encoding="utf-8-sig")
+        return None
+
+    return resolve
 
 
-def _check_functions(lines, filename, available):
-    """Raise ``MScriptFunctionError`` listing every function the import cannot handle."""
-    uses = {name: use for name, use in _function_uses(lines).items() if name not in _SUPPORTED_FUNCTIONS}
-    if not uses:
-        return
-    if available is None:
-        available = _default_available()
-    functions = []
-    first = None
-    for name, (column, numbers, called) in uses.items():
-        known = name in available
-        # A bare name that is not a command is left to the "Unknown variable" diagnostic.
-        if not called and not known:
-            continue
-        functions.append({"name": name, "available": known, "lines": numbers})
-        if first is None:
-            first = numbers[0], column
-    if functions:
-        raise MScriptFunctionError(filename, *first, functions)
-
-
-def translate(source: str, filename: str = "<m-script>", available=None) -> str:
-    """Convert the supported subset, keeping generated lines aligned with the original.
+def translate(source: str, filename: str = "<m-script>", available=None, resolve=None) -> str:
+    """Convert an .m script or function file to Python for a PyCalcura Studio session.
 
     ``available`` is the collection of command names of the target session; by default the commands
-    of a new session. Before any translation every function call is checked against it.
+    of a new session. ``resolve(name)`` may return ``(filename, source)`` of an .m function file that
+    the script calls (for example a file in the same folder); such files are translated too. Before
+    any code is generated, every function call is checked, and all missing functions are listed in
+    one diagnostic.
     """
     if not isinstance(source, str):
         raise TypeError(".m source must be text")
-    normalized = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
-    for number, line in enumerate(lines, 1):
-        if "\x00" in line:
-            raise MScriptImportError(filename, number, line.index("\x00") + 1, "Unexpected NUL character")
-        if line.strip() in {"%{", "%}"}:
-            column = line.index("%") + 1
-            raise MScriptImportError(filename, number, column, "Block comments are outside the supported .m subset")
-    _check_functions(lines, filename, available)
+    if available is None:
+        available = _default_available()
+    available = frozenset(available)
+    unit, comments, total = _parse(source, filename)
+    _name_unit(unit, None)
+    units = [unit]
+    taken = {python for python in unit.names.values()}
+
+    # Collect the functions of other files that the script calls, with their own calls.
+    queue = [unit]
+    missing = {}
+    resolved = {}
+    while queue:
+        current = queue.pop(0)
+        for name, line, column, called in _unit_uses(current):
+            if name in current.names or name in resolved:
+                continue
+            if any(other.primary == name for other in units):
+                continue
+            if resolve is not None and (name not in _SUPPORTED_FUNCTIONS or name == "size"):
+                found = resolve(name) if name not in ("i", "j") else None
+                if found is not None:
+                    other_name, other_source = found
+                    other, other_comments, _ = _parse(other_source, other_name)
+                    if other.functions and not other.statements:
+                        _name_unit(other, name, taken)
+                        units.append(other)
+                        resolved[name] = other
+                        queue.append(other)
+                        continue
+            if name in _SUPPORTED_FUNCTIONS or name in available and name not in _UNTRANSLATABLE:
+                continue
+            if name in ("i", "j") or (name in ("nargin", "nargout") and current is not unit):
+                continue
+            if not called and name not in available:
+                continue  # left to the "Unknown variable" diagnostic
+            entry = missing.setdefault(name, {"name": name, "available": name in available, "lines": [],
+                                              "first": (current.filename, line, column)})
+            if current is unit and line not in entry["lines"]:
+                entry["lines"].append(line)
+    if missing:
+        functions = []
+        for entry in missing.values():
+            if not entry["lines"]:
+                entry["lines"] = [entry["first"][1]]
+            functions.append({"name": entry["name"], "available": entry["available"], "lines": entry["lines"]})
+        first = min(missing.values(), key=lambda e: (e["first"][0] != filename, e["first"][1], e["first"][2]))
+        raise MScriptFunctionError(first["first"][0], first["first"][1], first["first"][2], functions)
+
+    generator = _Generator(units, filename, available, comments)
+    generator.short_calls = set()
+    for each in units:
+        for function in _all_functions(each.functions):
+            generator.functions[each.names[function.name]] = function
+    _short_calls(generator, units)
+
     output = []
-    defined = set()
-    for number, line in enumerate(lines, 1):
-        parser = _Line(line, filename, number, defined)
-        try:
-            output.append(parser.statement())
-        except RecursionError:
-            parser.error("Expression is nested too deeply")
-    python = "\n".join(output)
+    hoisted = []
+    for other in units:
+        functions = list(_all_functions(other.functions))
+        if not functions:
+            continue
+        hoisted.append((other, functions))
+    if unit.statements and any(functions for _, functions in hoisted):
+        # Python defines functions when it runs their definitions: place them before the script.
+        for other, functions in hoisted:
+            generator.current_unit = other
+            for function in functions:
+                generator.entries = []
+                generator.function(function, other, other.names[function.name])
+                function_lines = generator.layout(generator.entries, _function_comments(other, function),
+                                                  function.line, None)
+                text = [line for line in function_lines]
+                while text and not text[0].strip():
+                    text.pop(0)
+                origin = "" if other is unit else f" from {_basename(other.filename)}"
+                output.append(f"# Function {function.name}{origin} (line {function.line})")
+                output.extend(text)
+                output.append("")
+        generator.current_unit = unit
+        generator.entries = []
+        scope = _Scope(generator, unit)
+        defined = set()
+        for statement in unit.statements:
+            generator.statement(statement, scope, 0, defined)
+        script_comments = {line: value for line, value in comments.items()
+                           if not any(f.line <= line <= f.end_line for f in _all_functions(unit.functions))}
+        output.append("# Script")
+        offset = len(output)
+        body = generator.layout(_shift(generator.entries, offset), _shift_comments(script_comments, offset),
+                               offset + 1, None)
+        output.extend(body)
+        python = "\n".join(output).rstrip("\n") + "\n"
+    else:
+        generator.current_unit = unit
+        generator.entries = []
+        scope = _Scope(generator, unit)
+        defined = set()
+        for statement in unit.statements:
+            generator.statement(statement, scope, 0, defined)
+        for function in _all_functions(unit.functions):
+            generator.function(function, unit, unit.names[function.name])
+        lines = generator.layout(generator.entries, comments, 1, total)
+        for other, functions in hoisted:
+            if other is unit:
+                continue
+            generator.current_unit = other
+            for function in functions:
+                generator.entries = []
+                generator.function(function, other, other.names[function.name])
+                function_lines = generator.layout(generator.entries, _function_comments(other, function),
+                                                  function.line, None)
+                while function_lines and not function_lines[0].strip():
+                    function_lines.pop(0)
+                lines += ["", f"# Function {function.name} from {_basename(other.filename)} (line {function.line})"]
+                lines += function_lines
+        if not unit.statements and unit.functions:
+            primary = unit.functions[0]
+            if not [p for p in primary.params if p != "varargin"]:
+                lines += ["", f"{unit.names[primary.name]}()  # Run the primary function"]
+        python = "\n".join(lines)
+        if source.endswith(("\n", "\r")) and not python.endswith("\n"):
+            python += "\n"
+        while python.endswith("\n\n") and not source.endswith(("\n\n", "\r\n\r\n")):
+            python = python[:-1]
+    python = _neutralize_encoding(python)
     try:
         compile(python, filename, "exec", dont_inherit=True)
     except (SyntaxError, RecursionError) as error:
         number = getattr(error, "lineno", None) or 1
-        column = len(lines[number - 1]) - len(lines[number - 1].lstrip(" \t")) + 1
-        raise MScriptImportError(filename, number, column, "Expression is too complex to translate") from None
+        message = "Expression is too complex to translate" if isinstance(error, RecursionError) \
+            else f"Translation produced invalid Python ({error.msg})"
+        raise MScriptImportError(filename, number, 1, message) from None
     return python
 
 
-def _matrix(value):
-    import numpy as np
-
-    array = np.atleast_2d(value)
-    if array.ndim != 2 or array.dtype.kind not in "buifc":
-        raise ValueError(".m imports operate on numeric scalars and 2D arrays")
-    return array
+def _function_comments(unit, function):
+    nested = [f for f in _all_functions(function.functions)]
+    return {line: value for line, value in unit.comments.items()
+            if function.line <= line <= function.end_line
+            and not any(n.line <= line <= n.end_line for n in nested)}
 
 
-def _scalar(value):
-    array = _matrix(value)
-    if array.size != 1:
-        raise ValueError("Scalar in the imported .m expression is required")
-    return array.item()
+def _neutralize_encoding(python):
+    lines = python.split("\n")
+    for k in range(min(2, len(lines))):
+        if lines[k].lstrip().startswith("#"):
+            lines[k] = re.sub(r"coding(?=[:=])", "Coding", lines[k])
+    return "\n".join(lines)
 
 
-def _m_mtimes(left, right):
-    left, right = _matrix(left), _matrix(right)
-    if left.size == 1:
-        return left.item() * (right.item() if right.size == 1 else right)
-    if right.size == 1:
-        return left * right.item()
-    return left @ right
+def _shift(entries, offset):
+    return [_Entry(e.line + offset, e.depth, e.text, e.kind) for e in entries]
 
 
-def _m_rdivide(left, right):
-    import numpy as np
-
-    return np.divide(left, right)
+def _shift_comments(comments, offset):
+    return {line + offset: value for line, value in comments.items()}
 
 
-def _m_ldivide(left, right):
-    return _m_rdivide(right, left)
+def _basename(filename):
+    return filename.replace("\\", "/").rsplit("/", 1)[-1]
 
 
-def _m_mldivide(left, right):
-    from . import catalog
-
-    left, right = _matrix(left), _matrix(right)
-    if left.size == 1:
-        return _m_ldivide(left.item(), right)
-    if left.shape[0] != left.shape[1]:
-        raise ValueError("Imported .m matrix division requires a square coefficient matrix")
-    return catalog.linsolve(left, right)
-
-
-def _m_mrdivide(left, right):
-    if _matrix(right).size == 1:
-        return _m_rdivide(left, _scalar(right))
-    return _m_mldivide(_matrix(right).T, _matrix(left).T).T
-
-
-def _m_power(base, exponent):
-    import numpy as np
-
-    base, exponent = np.asarray(base), np.asarray(exponent)
-    real_inputs = not np.iscomplexobj(base) and not np.iscomplexobj(exponent)
-    if real_inputs:
-        with np.errstate(invalid="ignore"):
-            fractional = np.isfinite(exponent) & (np.trunc(exponent) != exponent)
-        if np.any((base < 0) & fractional):
-            base = base.astype(complex)
-    result = np.power(base, exponent)
-    if real_inputs:
-        # .m arithmetic propagates real NaNs even when the other operand is a unit base or a zero exponent.
-        missing = np.isnan(base) | np.isnan(exponent)
-        if np.any(missing):
-            result = np.where(missing, np.nan, result)
-    return result
+def _name_unit(unit, primary, taken=None):
+    """Assign Python names to the functions of a unit; private ones of other files get a prefix."""
+    functions = list(_all_functions(unit.functions))
+    if primary is not None and functions:
+        unit.primary = primary
+        unit.names[functions[0].name] = _python_name(primary)
+        unit.names[primary] = _python_name(primary)
+        rest = functions[1:]
+    else:
+        rest = functions
+        if functions and not unit.statements:
+            unit.primary = functions[0].name
+    for function in rest:
+        python = _python_name(function.name)
+        if taken is not None and python in taken:
+            python = f"{_python_name(primary or 'local')}_{function.name}"
+        unit.names.setdefault(function.name, python)
+    if taken is not None:
+        taken.update(unit.names.values())
 
 
-def _m_mpower(base, exponent):
-    import numpy as np
-
-    base = _matrix(base)
-    exponent = _scalar(exponent)
-    if base.size == 1:
-        return _m_power(base.item(), exponent)
-    return np.linalg.matrix_power(base, _signed_integer(exponent, "Matrix exponent"))
-
-
-def _m_transpose(value, conjugate):
-    matrix = _matrix(value)
-    return matrix.conj().T if conjugate else matrix.T
-
-
-def _signed_integer(value, label):
-    from math import isfinite
-    from numbers import Real
-
-    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or int(value) != value:
-        raise ValueError(f"{label} must be a finite real integer in an .m import")
-    return int(value)
+def _short_calls(generator, units):
+    """Functions that some call site invokes with fewer arguments than parameters."""
+    counts = {}
+    for unit in units:
+        for function in _all_functions(unit.functions):
+            counts[unit.names[function.name]] = len([p for p in function.params if p != "varargin"])
+    for unit in units:
+        bodies = [unit.statements] + [f.body for f in _all_functions(unit.functions)]
+        for body in bodies:
+            for statement in _walk_statements(body):
+                for expression in _expressions(statement):
+                    _short_call_nodes(expression, unit, counts, generator.short_calls)
 
 
-def _m_range(start, step, stop):
-    import numpy as np
-
-    first = _signed_integer(_scalar(start), "Range start")
-    increment = _signed_integer(_scalar(step), "Range step")
-    last = _signed_integer(_scalar(stop), "Range end")
-    if max(abs(first), abs(increment), abs(last)) > 2**53:
-        raise ValueError(".m import range operands must be exactly representable as doubles")
-    count = max(0, (last - first) // increment + 1) if increment else 0
-    return (first + increment * np.arange(count, dtype=np.int64)).astype(float).reshape(1, -1)
-
-
-def _m_index(value, *indices):
-    from .catalog import _integer
-
-    matrix = _matrix(value)
-    offsets = tuple(_integer(_scalar(index), 1, ".m index") - 1 for index in indices)
-    if len(offsets) == 1:
-        row_count, column_count = matrix.shape
-        if offsets[0] >= row_count * column_count:
-            raise IndexError("Linear .m index exceeds the array bounds")
-        column, row = divmod(offsets[0], row_count)
-        offsets = row, column
-    return matrix[offsets]
+def _short_call_nodes(node, unit, counts, found):
+    if isinstance(node, _Index) and isinstance(node.target, _Name):
+        python = unit.names.get(node.target.name)
+        if python in counts and len(node.args) < counts[python]:
+            found.add(python)
+        for arg in node.args:
+            _short_call_nodes(arg, unit, counts, found)
+        return
+    if isinstance(node, _Name):
+        python = unit.names.get(node.name)
+        if python in counts and counts[python] > 0:
+            found.add(python)
+    elif isinstance(node, _Handle):
+        python = unit.names.get(node.name)
+        if python in counts:
+            found.add(python)
+    for child in _children(node):
+        _short_call_nodes(child, unit, counts, found)
 
 
-def _m_linspace(start, stop, n=100):
-    from . import catalog
-
-    return catalog.linspace(_scalar(start), _scalar(stop), _scalar(n)).reshape(1, -1)
-
-
-def _m_size(value, dim=None):
-    from . import catalog
-
-    matrix = _matrix(value)
-    if dim is None:
-        return catalog.array([matrix.shape], dtype=float)
-    return float(catalog.size(matrix, _scalar(dim)))
+def translate_expression(source):
+    """Translate one .m expression (used by ``str2func`` at run time)."""
+    unit, _, _ = _parse(f"__mscript_expression = {source};", "<expression>")
+    generator = _Generator([unit], "<expression>", _default_available(), {})
+    generator.current_unit = unit
+    generator.short_calls = set()
+    scope = _Scope(generator, unit)
+    statement = unit.statements[0]
+    return generator.expression(statement.value, scope)
 
 
-def _m_reshape(value, rows, columns):
-    from . import catalog
-
-    matrix = _matrix(value)
-    dimensions = []
-    for size in (rows, columns):
-        array = _matrix(size)
-        if array.shape == (0, 0):
-            dimensions.append(-1)
-        else:
-            dimensions.append(catalog._integer(_scalar(size), 0, "Reshape size"))
-    return catalog.reshape(matrix, *dimensions)
-
-
-def _m_reduce(operation, value, dim=None):
-    matrix = _matrix(value)
-    if dim is None:
-        if matrix.shape == (0, 0):
-            return operation(matrix, "all")
-        return operation(matrix)
-    return operation(matrix, dim if isinstance(dim, str) else _scalar(dim))
-
-
-def _m_fft(value, n=None, dim=None):
-    from . import catalog
-
-    matrix = _matrix(value)
-    if n is not None:
-        n = None if _matrix(n).shape == (0, 0) else _scalar(n)
-    if dim is not None:
-        dim = _scalar(dim)
-    return catalog.fft(matrix, n, dim)
-
+# ======================================================================= runtime aliases
 
 def runtime_functions(plots):
     """Return the reserved aliases used by generated code in a PyCalcura Studio session."""
-    from functools import partial
+    from . import mscript_runtime as runtime
+    from .text_chars_m26 import char
 
-    from . import catalog
-
-    commands = {
-        "float": float, "disp": print, "array": catalog.array,
-        "linspace": _m_linspace, "size": _m_size, "reshape": _m_reshape,
-        "numel": _m_numel,
-        "sum": partial(_m_reduce, catalog.sum), "mean": partial(_m_reduce, catalog.mean),
-        "fft": _m_fft,
-        "mtimes": _m_mtimes, "mldivide": _m_mldivide, "mrdivide": _m_mrdivide,
-        "rdivide": _m_rdivide, "ldivide": _m_ldivide, "power": _m_power,
-        "mpower": _m_mpower, "transpose": _m_transpose, "range": _m_range,
-        "index": _m_index,
+    names = {
+        "index": runtime.index, "brace": runtime.brace, "braces": runtime.braces, "field": runtime.field,
+        "fields": runtime.fields, "end": runtime.end, "colon": runtime.COLON, "set": runtime.set,
+        "delete": runtime.delete, "range": runtime.range_, "for_range": runtime.for_range,
+        "for_columns": runtime.for_columns, "array": runtime.array, "matrix": runtime.matrix,
+        "cell": runtime.cell, "char": char, "mtimes": runtime.mtimes, "mrdivide": runtime.mrdivide,
+        "mldivide": runtime.mldivide, "rdivide": runtime.rdivide, "ldivide": runtime.ldivide,
+        "power": runtime.power, "mpower": runtime.mpower, "transpose": runtime.transpose,
+        "uminus": runtime.uminus, "not": runtime.not_, "and": runtime.and_, "or": runtime.or_,
+        "true": runtime.true, "copy": runtime.copy, "outputs": runtime.outputs, "call": runtime.call,
+        "nargin": runtime.nargin, "varargin": runtime.varargin, "return": runtime.return_,
+        "case": runtime.case, "show": runtime.show, "echo": runtime.echo, "error": runtime.error,
+        "warning": runtime.warning, "rethrow": runtime.rethrow, "assert": runtime.assert_,
+        "tic": runtime.tic, "toc": runtime.toc, "clc": runtime.clc, "drawnow": runtime.drawnow,
+        "format": runtime.format_, "shading": runtime.shading, "pause": runtime.pause,
+        "deal": runtime.deal, "class": runtime.class_, "func2str": runtime.func2str,
+        "str2func": runtime.str2func, "isstruct": runtime.isstruct, "size": runtime.size,
+        "stored": runtime.stored, "clear": runtime.clear_variables, "float": float,
+        "range_of": runtime.range_of, "inputname": runtime.inputname, "Map": runtime.Map,
+        "keys": runtime.keys, "values": runtime.values, "isKey": runtime.isKey, "remove": runtime.remove,
+        "timeit": runtime.timeit, "celldisp": runtime.celldisp, "lastwarn": runtime.lastwarn,
+        "exist": runtime.exist, "display": runtime.display, "disp": runtime.disp, "row": runtime.row,
     }
-    numeric = catalog.numeric_functions()
-    commands.update({name: numeric[name] for name in _EXTENDED_CALLS})
-    commands["char"] = numeric["char"]
-    commands["fileparts"] = partial(numeric["fileparts"], nargout=1)
-    for name in ("sin", "cos", "sqrt", "peaks"):
-        commands[name] = numeric[name]
-    for name in ("zeros", "ones", "eye"):
-        commands[name] = _scalar_arguments(numeric[name])
-    commands["logspace"] = _scalar_arguments(numeric["logspace"])
-    commands.update({name: command for name, command in plots.commands().items() if name in _STATEMENTS})
-    commands["figure"] = _scalar_arguments(plots.figure)
-    commands["close"] = _close_figure(plots.close)
-    return {f"__mscript_{name}": function for name, function in commands.items()}
-
-
-def _m_numel(value):
-    return float(_matrix(value).size)
-
-
-def _scalar_arguments(function):
-    def invoke(*arguments):
-        return function(*(_scalar(argument) for argument in arguments))
-
-    return invoke
-
-
-def _close_figure(close):
-    def invoke(figure=None):
-        return close(figure if figure is None or isinstance(figure, str) else _scalar(figure))
-
-    return invoke
+    names.update(runtime.graphics_functions(plots))
+    return {f"__mscript_{name}": function for name, function in names.items()}

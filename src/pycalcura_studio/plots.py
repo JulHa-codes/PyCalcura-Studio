@@ -1,6 +1,7 @@
 """Figure state, screen-sized previews, and headless PNG rendering."""
 
 from dataclasses import dataclass, field
+from functools import wraps
 from math import isfinite
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import numpy as np
 from .catalog import _integer
 from .plot_edit import PlotEditing
 from .plot_layout import PlotLayout
-from .plot_types import PlotTypes, line_groups, scalar, switched
+from .plot_types import PlotTypes, line_groups, line_style, scalar, switched
 
 
 @dataclass
@@ -209,9 +210,9 @@ class PlotStore(PlotTypes, PlotLayout, PlotEditing):
             self.plot3, self.scatter3, self.surf, self.mesh, self.contour, self.contourf, self.imagesc,
             self.colorbar, self.colormap, self.zlabel, self.view, self.xline, self.yline, self.exportgraphics,
             self.xticks, self.yticks, self.xticklabels, self.yticklabels, self.xtickangle, self.ytickangle,
-            self.box,
+            self.box, self.rectangle,
         )
-        return {function.__name__: function for function in functions}
+        return {function.__name__: _text_arguments(function) for function in functions}
 
     def list_figures(self):
         """List open figures and their current revisions."""
@@ -306,6 +307,37 @@ class PlotStore(PlotTypes, PlotLayout, PlotEditing):
         Example: plot([1, 2, 3], [2, 5, 4], '--or', LineWidth=1.5)
         """
         self._plot(x_or_y, y, series, properties)
+
+    def rectangle(self, *, Position=(0, 0, 1, 1), Curvature=0, **properties):
+        """Draw a rectangle [x, y, width, height] on the current axes; Curvature rounds its corners.
+
+        A curvature of 1 in both directions draws an ellipse. The rectangle is added to the
+        axes without replacing their contents.
+
+        Example: rectangle(Position=[0, 0, 2, 1], Curvature=[1, 1])
+        """
+        values = np.asarray(Position, dtype=float).reshape(-1)
+        if values.size != 4 or not np.all(np.isfinite(values)) or values[2] < 0 or values[3] < 0:
+            raise ValueError("Position must be [x, y, width, height] with a nonnegative size")
+        bends = np.asarray(Curvature, dtype=float).reshape(-1)
+        if bends.size not in (1, 2) or np.any((bends < 0) | (bends > 1)):
+            raise ValueError("Curvature must be one or two values between 0 and 1")
+        if bends.size == 1:
+            bends = np.repeat(bends, 2)
+        x0, y0, width, height = values
+        rx, ry = bends[0] * width / 2, bends[1] * height / 2
+        corners = ((x0 + width - rx, y0 + height - ry, 0.0), (x0 + rx, y0 + height - ry, 0.5 * np.pi),
+                   (x0 + rx, y0 + ry, np.pi), (x0 + width - rx, y0 + ry, 1.5 * np.pi))
+        angles = np.linspace(0, np.pi / 2, 17)
+        x = np.concatenate([cx + rx * np.cos(start + angles) for cx, _, start in corners])
+        y = np.concatenate([cy + ry * np.sin(start + angles) for _, cy, start in corners])
+        x, y = np.append(x, x[0]), np.append(y, y[0])
+        color = properties.pop("EdgeColor", None)
+        if color is not None and "Color" not in properties:
+            properties["Color"] = color
+        properties.setdefault("Color", "k")
+        properties.pop("FaceColor", None)
+        self._add([_series(x, y, line_style(None, **properties))], overlay=True)
 
     def semilogx(self, x_or_y, y=None, *series, **properties):
         """Plot lines with a base-10 logarithmic horizontal axis.
@@ -482,3 +514,25 @@ class PlotStore(PlotTypes, PlotLayout, PlotEditing):
         with rc_context({"path.simplify": False, "axes.formatter.use_locale": False}):
             image, _ = render(canvas, dpi=dpi, background=face)
             image.savefig(destination, format=suffix, dpi=dpi, transparent=transparent, facecolor="none" if transparent else face)
+
+
+def _plain_text(value):
+    """Python text for a character row, and a tuple of texts for a cell array of text."""
+    from .container_types_m26 import CellArray
+    from .text_chars_m26 import char_text
+
+    if isinstance(value, CellArray):
+        items = [_plain_text(item) for item in value.ravel(order="F")]
+        return tuple(items) if all(isinstance(item, str) for item in items) else value
+    text = char_text(value)
+    return text if isinstance(text, str) else value
+
+
+def _text_arguments(function):
+    """Accept character arrays and cells of text wherever a command takes text."""
+    @wraps(function)
+    def command(*arguments, **properties):
+        return function(*map(_plain_text, arguments),
+                        **{name: _plain_text(value) for name, value in properties.items()})
+
+    return command

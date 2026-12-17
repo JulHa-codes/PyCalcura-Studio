@@ -64,11 +64,11 @@ def _write_output(text, path):
 
 
 def _import_m_script(arguments):
-    from .mscript import MScriptImportError, translate
+    from .mscript import MScriptImportError, file_resolver, translate
 
     try:
         source = arguments.file.read_text(encoding="utf-8-sig")
-        python = translate(source, str(arguments.file))
+        python = translate(source, str(arguments.file), resolve=file_resolver(arguments.file))
         _write_output(python, arguments.output)
     except UnicodeError as error:
         print(f"{arguments.file}: cannot translate UTF-8 text: {error}", file=sys.stderr)

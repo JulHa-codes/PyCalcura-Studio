@@ -26,12 +26,21 @@ def _integer(value, minimum, label):
 def _shape(first, rest, *, square=False, minimum=0):
     if not rest and isinstance(first, (tuple, list)):
         dimensions = first
-    elif not rest and isinstance(first, np.ndarray) and first.ndim == 1:
-        dimensions = tuple(first)
+    elif not rest and isinstance(first, np.ndarray) and first.size > 1 and (
+            first.ndim == 1 or first.ndim == 2 and first.shape[0] == 1):
+        # A size vector such as [2, 3] (a row, as written in a bracket literal).
+        dimensions = tuple(first.reshape(-1))
     else:
         dimensions = (first, *rest)
     if not dimensions:
         raise ValueError("Supply at least one dimension")
+    if minimum < 0:
+        # An empty size marks the dimension to infer, as -1 does.
+        dimensions = tuple(-1 if isinstance(item, np.ndarray) and item.size == 0 else item
+                           for item in dimensions)
+    # A size given as a one-element array, such as size(A, 1) kept as a 1 x 1 matrix.
+    dimensions = tuple(item.reshape(-1)[0] if isinstance(item, np.ndarray) and item.size == 1
+                       and item.dtype.kind in "iuf" else item for item in dimensions)
     sizes = tuple(_integer(item, minimum, "Size") for item in dimensions)
     return sizes * 2 if square and len(sizes) == 1 else sizes
 
