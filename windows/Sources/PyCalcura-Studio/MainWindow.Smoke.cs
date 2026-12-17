@@ -23,6 +23,8 @@ public sealed partial class MainWindow
     private string? smokeDirectory;
     /// The step a smoke run is in, named by the timeout message.
     private string smokeStep = "start";
+    /// The result line of a successful run (the model smoke test sets its own).
+    private string smokeSuccessLine = "PYCALCURA_STUDIO_SMOKE_OK tabs save history paths help workspace plots restart m-import debugger";
     private readonly List<(int Line, string Action)> smokeDebugSteps = [];
 
     private async void StartSmoke()
@@ -341,7 +343,7 @@ public sealed partial class MainWindow
             WriteSmokeResult($"PYCALCURA_STUDIO_SMOKE_FAILED {error}", true);
             SmokeExit.Now(1);
         }
-        WriteSmokeResult("PYCALCURA_STUDIO_SMOKE_OK tabs save history paths help workspace plots restart m-import debugger", false);
+        WriteSmokeResult(smokeSuccessLine, false);
         SmokeExit.Now(0);
     }
 

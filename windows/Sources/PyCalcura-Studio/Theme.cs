@@ -45,6 +45,68 @@ public static class Theme
     public static readonly Pair Number = new(0xC0610B, 0xF5B26B);
     public static readonly Pair Comment = new(0x8A96A3, 0x6C7884);
 
+    // Block diagram editor.
+    public static readonly Pair ModelBackground = new(0xF4F6F9, 0x171A1E);
+    public static readonly Pair ModelGrid = new(0x9AA7B5, 0x5A6573, 115, 115);
+    public static readonly Pair BlockFill = new(0xFFFFFF, 0x262B31);
+    public static readonly Pair BlockStroke = new(0x3A4450, 0xC7D0DA, 140, 115);
+    public static readonly Pair Wire = new(0x3E4A57, 0xAEB9C5);
+    public static readonly Pair CardBorder = new(0x000000, 0xFFFFFF, 18, 20);
+
+    /// Colour of a block library category (the accent band of blocks and the library chips).
+    public static Pair Category(string name)
+    {
+        var key = name.ToLowerInvariant();
+        (string Key, uint Light, uint Dark)[] table =
+        [
+            ("generator", 0x1E9E5A, 0x52D48A), ("source", 0x1E9E5A, 0x52D48A),
+            ("sink", 0x7B4FD6, 0xA98BFF), ("scope", 0x7B4FD6, 0xA98BFF), ("output", 0x7B4FD6, 0xA98BFF),
+            ("continuous", 0x2B6FD6, 0x6EA8FF), ("discrete", 0xD97A06, 0xFFB547),
+            ("math", 0x0B8A7E, 0x3FD2BE), ("logic", 0xC2410C, 0xFF8A5B), ("bit", 0xC2410C, 0xFF8A5B),
+            ("routing", 0x5B6672, 0xA3AFBB), ("signal", 0x5B6672, 0xA3AFBB), ("port", 0x5B6672, 0xA3AFBB),
+            ("nonlinear", 0xD63B4B, 0xFF6B78), ("discontinu", 0xD63B4B, 0xFF6B78),
+            ("lookup", 0xA16207, 0xF2C14E), ("table", 0xA16207, 0xF2C14E),
+            ("chart", 0xB0328F, 0xF27AD0), ("state", 0xB0328F, 0xF27AD0),
+            ("submodel", 0x2B6FD6, 0x6EA8FF), ("subsystem", 0x2B6FD6, 0x6EA8FF), ("structure", 0x2B6FD6, 0x6EA8FF),
+            ("fmu", 0x0E7490, 0x5CC8E0), ("code", 0x0E7490, 0x5CC8E0), ("user", 0x0E7490, 0x5CC8E0),
+            ("arithmetic", 0x0B8A7E, 0x3FD2BE), ("comparison", 0xC2410C, 0xFF8A5B), ("wiring", 0x5B6672, 0xA3AFBB),
+            ("hierarchy", 0x2B6FD6, 0x6EA8FF), ("utilit", 0x0E7490, 0x5CC8E0),
+        ];
+        foreach (var entry in table)
+        {
+            if (key.Contains(entry.Key)) return new Pair(entry.Light, entry.Dark);
+        }
+        (uint, uint)[] fallback = [(0x2B6FD6, 0x6EA8FF), (0x0B8A7E, 0x3FD2BE), (0x7B4FD6, 0xA98BFF),
+                                   (0xD97A06, 0xFFB547), (0xB0328F, 0xF27AD0), (0x0E7490, 0x5CC8E0)];
+        var hash = 0;
+        foreach (var rune in key.EnumerateRunes()) hash = (hash * 31 + rune.Value) & 0xFFFF;
+        var pick = fallback[hash % fallback.Length];
+        return new Pair(pick.Item1, pick.Item2);
+    }
+
+    /// Segoe Fluent Icons glyph for a block library category.
+    public static string CategoryGlyph(string name)
+    {
+        var key = name.ToLowerInvariant();
+        (string Key, string Glyph)[] table =
+        [
+            ("generator", ""), ("source", ""), ("sink", ""), ("scope", ""), ("output", ""),
+            ("continuous", ""), ("discrete", ""), ("math", ""), ("logic", ""), ("bit", ""),
+            ("routing", ""), ("signal", ""), ("port", ""), ("nonlinear", ""), ("discontinu", ""),
+            ("lookup", ""), ("table", ""), ("chart", ""), ("state", ""), ("submodel", ""),
+            ("subsystem", ""), ("structure", ""), ("fmu", ""), ("code", ""), ("user", ""),
+            ("arithmetic", ""), ("comparison", ""), ("wiring", ""), ("hierarchy", ""),
+            ("utilit", ""),
+        ];
+        foreach (var entry in table)
+        {
+            if (key.Contains(entry.Key)) return entry.Glyph;
+        }
+        return "";
+    }
+
+    public static Color WithAlpha(Color color, double alpha) => Color.FromArgb((byte)Math.Clamp(alpha * 255, 0, 255), color.R, color.G, color.B);
+
     /// Colour of a type badge in the variables inspector.
     public static Pair TypeTint(string type)
     {

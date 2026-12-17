@@ -29,6 +29,32 @@ public static partial class WindowSupport
             area.Y + Math.Max(0, (area.Height - pixelHeight) / 2 + offset), pixelWidth, pixelHeight));
     }
 
+    private static readonly SemaphoreSlim dialogGate = new(1, 1);
+
+    /// Shows a dialog in the window of `root`. Only one ContentDialog may be open at a time, across all windows.
+    public static async Task<Microsoft.UI.Xaml.Controls.ContentDialogResult> ShowDialog(Microsoft.UI.Xaml.Controls.ContentDialog dialog,
+                                                                                        FrameworkElement root)
+    {
+        await dialogGate.WaitAsync();
+        try
+        {
+            dialog.XamlRoot = root.XamlRoot;
+            dialog.RequestedTheme = root.ActualTheme;
+            return await dialog.ShowAsync();
+        }
+        finally
+        {
+            dialogGate.Release();
+        }
+    }
+
+    /// The system alert sound (NSSound.beep on macOS).
+    public static void Beep() => MessageBeep(0xFFFFFFFF);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool MessageBeep(uint type);
+
     public static double Scale(Window window) => GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window)) / 96.0;
 
     private static PointInt32 CursorPosition() => GetCursorPos(out var point) ? new PointInt32(point.X, point.Y) : default;

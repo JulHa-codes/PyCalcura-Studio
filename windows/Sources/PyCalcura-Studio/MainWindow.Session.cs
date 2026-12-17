@@ -36,7 +36,9 @@ public sealed partial class MainWindow
                 WorkerReady = true;
                 workerStarting = false;
                 SetStatus("Python ready");
-                if (smoke && !smokeStarted) StartSmoke();
+                if (smoke && !smokeStarted && smokeTool is not null) StartToolSmoke();
+                else if (smoke && !smokeStarted && smokeModel is not null) StartModelSmoke(smokeModel);
+                else if (smoke && !smokeStarted) StartSmoke();
                 else _ = RefreshAfterStart();
                 break;
             case WorkerStateKind.Stopped:
@@ -320,6 +322,7 @@ public sealed partial class MainWindow
                 window.SetRevision(revision);
             }
         }
+        StudioVariablesChanged();
     }
 
     public static bool SamePath(string first, string second) =>
@@ -338,6 +341,7 @@ public sealed partial class MainWindow
         figures.Clear();
         pendingFigureCloses.Clear();
         foreach (var window in open) window.CloseWithoutRequest();
+        StudioVariablesChanged();
     }
 
     // MARK: Figures
@@ -538,14 +542,13 @@ public sealed partial class MainWindow
         if (await ShowDialog(dialog) == ContentDialogResult.Primary) ShowLicenses();
     }
 
-    // MARK: Events of features that follow in later Windows releases
-
-    private void ModelOpenRequested(ModelOpenRequest request) =>
-        AppendOutput($"open_model: the block diagram editor is not available in the Windows version yet ({request.Name}).\n", true);
+    // MARK: Studio events (job_started, job_progress, job_finished, studio_open)
 
     private void StudioEvent(string name, JsonObject message)
     {
-        if (name != "studio_open") return;
+        var handled = false;
+        HandleStudioEvent(name, message, ref handled);
+        if (handled || name != "studio_open") return;
         var tool = message.Str("tool") == "network" ? "Network Lab" : "Optimizer Studio";
         AppendOutput($"{tool} is not available in the Windows version yet. The generated scripts run in the console.\n", true);
     }

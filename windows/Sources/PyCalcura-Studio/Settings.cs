@@ -17,6 +17,8 @@ public sealed class Settings
     /// Null until the user answered the question before the first automatic update check.
     public bool? AutomaticUpdateChecks { get; set; }
     public DateTime? LastUpdateCheck { get; set; }
+    /// Last format chosen in the model editor's Export Code dialog (0 C, 1 Python, 2 FMU).
+    public int ModelExportTarget { get; set; }
 
     public sealed class WindowPlacement
     {

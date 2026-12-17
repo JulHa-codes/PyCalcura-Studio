@@ -412,11 +412,7 @@ public sealed partial class MainWindow
         else if (extension == "py") OpenScript(entry.Path);
         else if (extension == "m") _ = ImportMScriptReporting(entry.Path);
         else if (WorkspaceExtensions.Contains(extension)) _ = RunRequest("load", Params(("path", entry.Path)));
-        else if (IsModelFile(entry.Path))
-        {
-            ShowError("The block diagram editor is not available in the Windows version yet. "
-                      + "Models can be simulated from the console with the model commands.", $"Could not open {System.IO.Path.GetFileName(entry.Path)}");
-        }
+        else if (IsModelFile(entry.Path)) OpenModel(entry.Path);
         else if (DataExtensions.Contains(extension) && WorkerReady && !Busy) OpenImportTool(entry.Path);
     }
 

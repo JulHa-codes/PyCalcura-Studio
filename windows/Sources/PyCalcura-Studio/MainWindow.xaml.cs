@@ -17,6 +17,11 @@ public sealed partial class MainWindow : Window
 
     private readonly bool smoke;
     private readonly string? smokeScript;
+    /// `--smoke-model PATH`: the model to run the block diagram smoke test with.
+    private readonly string? smokeModel;
+    /// `--smoke-tool NAME [--smoke-file PATH]`: a smoke test of a studio tool (see MainWindow.Hooks.cs).
+    private readonly string? smokeTool;
+    private readonly string? smokeToolFile;
     public string ActiveDirectory { get; private set; }
     private List<string> paths = [];
     private int workerGeneration;
@@ -53,10 +58,14 @@ public sealed partial class MainWindow : Window
 
     public nint Handle => WinRT.Interop.WindowNative.GetWindowHandle(this);
 
-    public MainWindow(string directory, bool smoke, string? smokeScript)
+    public MainWindow(string directory, bool smoke, string? smokeScript, string? smokeModel = null,
+                      string? smokeTool = null, string? smokeToolFile = null)
     {
         this.smoke = smoke;
         this.smokeScript = smokeScript;
+        this.smokeModel = smokeModel;
+        this.smokeTool = smokeTool;
+        this.smokeToolFile = smokeToolFile;
         ActiveDirectory = directory;
         history = smoke ? [] : [.. Settings.Shared.CommandHistory];
         InitializeComponent();
@@ -67,6 +76,8 @@ public sealed partial class MainWindow : Window
         worker = MakeWorker();
         ConsoleHost.Children.Add(console.Control);
         BuildMenu();
+        InitGui();
+        InitStudio();
         PlaceWindow();
         AppWindow.Closing += WindowClosing;
         NavigatorSplitter.Moved += SaveLayout;
@@ -83,7 +94,7 @@ public sealed partial class MainWindow : Window
         worker.Start();
         if (smoke)
         {
-            _ = Task.Delay(TimeSpan.FromSeconds(60)).ContinueWith(
+            _ = Task.Delay(TimeSpan.FromSeconds(smokeTool is not null ? 300 : smokeModel is null ? 60 : 120)).ContinueWith(
                 _ => DispatcherQueue.TryEnqueue(() => FinishSmoke($"Timed out ({smokeStep})")));
         }
     }
@@ -208,6 +219,10 @@ public sealed partial class MainWindow : Window
     public async Task<bool> ConfirmDiscardAll()
     {
         if (discardConfirmed || smoke) return true;
+        if (!await ConfirmDiscardModels()) return false;
+        var toolChecks = new List<Func<Task<bool>>>();
+        StudioDiscardChecks(toolChecks);
+        foreach (var check in toolChecks) if (!await check()) return false;
         if (!tabs.Any(tab => tab.IsDirty)) return true;
         discardConfirmed = await Confirm("Close with unsaved scripts?",
                                          "Changes in unsaved editor tabs will be discarded.", "Discard Changes");
@@ -225,6 +240,7 @@ public sealed partial class MainWindow : Window
         helpWindow?.Close();
         licensesWindow?.Close();
         importWindow?.Close();
+        CloseModelWindows();
         Close();
         Application.Current.Exit();
     }
@@ -272,6 +288,8 @@ public sealed partial class MainWindow : Window
         ImportButton.IsEnabled = WorkerReady && !Busy;
         PathsButton.IsEnabled = WorkerReady && !Busy;
         HelpButton.IsEnabled = WorkerReady && !Busy;
+        UpdateGuiControls();
+        UpdateStudioControls();
         UpdateMenuState();
         UpdateStatusDot();
     }
@@ -285,8 +303,6 @@ public sealed partial class MainWindow : Window
 
     // MARK: Dialogs
 
-    private readonly SemaphoreSlim dialogGate = new(1, 1);
-
     /// A two-button question; true for the primary button.
     public async Task<bool> Confirm(string title, string text, string primary, string cancel = "Cancel")
     {
@@ -298,20 +314,7 @@ public sealed partial class MainWindow : Window
         return await ShowDialog(dialog) == ContentDialogResult.Primary;
     }
 
-    public async Task<ContentDialogResult> ShowDialog(ContentDialog dialog)
-    {
-        await dialogGate.WaitAsync();
-        try
-        {
-            dialog.XamlRoot = Root.XamlRoot;
-            dialog.RequestedTheme = Root.ActualTheme;
-            return await dialog.ShowAsync();
-        }
-        finally
-        {
-            dialogGate.Release();
-        }
-    }
+    public Task<ContentDialogResult> ShowDialog(ContentDialog dialog) => WindowSupport.ShowDialog(dialog, Root);
 
     public void ShowError(Exception error, string message) => ShowError(error.Message, message);
 

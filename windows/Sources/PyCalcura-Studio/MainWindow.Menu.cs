@@ -46,8 +46,12 @@ public sealed partial class MainWindow
         var files = Submenu("File");
         Item(files, "new", "New Python Script", NewFile, VirtualKey.N, ctrl);
         Item(files, "open", "Open Python Script…", ChooseScript, VirtualKey.O, ctrl);
+        Item(files, "newModel", "New Model", NewModel, VirtualKey.M, ctrlShift);
+        Item(files, "openModel", "Open Model…", ChooseModel);
         Item(files, "importM", "Import .m Script…", ChooseMScript);
         Item(files, "import", "Import File…", ChooseImportFile, VirtualKey.I, ctrlShift);
+        GuiFileMenu(files, Item);
+        StudioFileMenu(files, Item);
         Separator(files);
         Item(files, "save", "Save Script", SaveScript, VirtualKey.S, ctrl);
         Item(files, "saveAs", "Save Script As…", SaveScriptAs, VirtualKey.S, ctrlShift);
@@ -83,6 +87,9 @@ public sealed partial class MainWindow
         Item(debug, "stepOver", "Step Over", () => ResumeDebugging("step_over"), VirtualKey.F10);
         Item(debug, "stepIn", "Step In", () => ResumeDebugging("step_in"), VirtualKey.F11);
         Item(debug, "stop", "Stop Debugging", DebugStop, VirtualKey.F5, VirtualKeyModifiers.Shift);
+
+        GuiMenus(Submenu, Item);
+        StudioMenus(Submenu, Item);
 
         var help = Submenu("Help");
         Item(help, "reference", "Function Reference", ShowHelp, VirtualKey.F1);
