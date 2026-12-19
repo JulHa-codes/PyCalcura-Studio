@@ -63,19 +63,27 @@ def _solve_ode(method, odefun, tspan, y0, rtol, atol, max_step):
     return result.t.reshape(-1, 1), result.y.T
 
 
-def ode45(odefun, tspan, y0, *, rtol=1e-3, atol=1e-6, max_step=None):
+def ode45(odefun, tspan, y0, options=None, *parameters, rtol=1e-3, atol=1e-6, max_step=None, nargout=2):
     """Solve a nonstiff ODE with Dormand–Prince RK45. Return column times and one solution row per time.
 
     The callback receives time and a 1-D state. Two times select adaptive output.
     Longer time vectors specify evaluation times. Use complex y0 for complex states.
     The default maximum step is one tenth of the interval.
+    Options come from odeset, and further arguments are passed to the callback.
+    nargout=1 returns a solution for deval, nargout=5 adds event times, states and numbers.
 
     Example: t, y = ode45(lambda t, y: -y, [0, 1, 2], 1)
     """
+    if options is not None or parameters or nargout != 2:
+        from .ode_solvers_m41 import solve
+
+        settings = {"RelTol": rtol, "AbsTol": atol, "MaxStep": max_step, **(options or {})}
+        return solve("ode45", odefun, tspan, y0, {k: v for k, v in settings.items() if v is not None}, parameters,
+                     nargout=nargout)
     return _solve_ode("RK45", odefun, tspan, y0, rtol, atol, max_step)
 
 
-def ode15s(odefun, tspan, y0, *, rtol=1e-3, atol=1e-6, max_step=None):
+def ode15s(odefun, tspan, y0, options=None, *parameters, rtol=1e-3, atol=1e-6, max_step=None, nargout=2):
     """Solve a stiff ODE with variable-order BDF/NDF. Return column times and one solution row per time.
 
     Time vectors, callbacks and tolerances work as in ode45. Supports explicit
@@ -83,4 +91,10 @@ def ode15s(odefun, tspan, y0, *, rtol=1e-3, atol=1e-6, max_step=None):
 
     Example: t, y = ode15s(lambda t, y: -1000 * y, [0, 0.01, 1], 1)
     """
+    if options is not None or parameters or nargout != 2:
+        from .ode_solvers_m41 import solve
+
+        settings = {"RelTol": rtol, "AbsTol": atol, "MaxStep": max_step, **(options or {})}
+        return solve("ode15s", odefun, tspan, y0, {k: v for k, v in settings.items() if v is not None}, parameters,
+                     nargout=nargout)
     return _solve_ode("BDF", odefun, tspan, y0, rtol, atol, max_step)

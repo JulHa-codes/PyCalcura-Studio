@@ -9,6 +9,11 @@ from .statistical_learning import _outputs
 
 def _group_vector(a):
     value = np.asarray(a)
+    if value.dtype.kind == "O":  # cells or objects with text
+        from .text_values_m25 import _text_array
+
+        texts = np.asarray(_text_array(value))
+        value = texts.astype("U") if texts.dtype.kind == "O" and all(isinstance(v, str) for v in texts.ravel()) else texts
     if sum(length > 1 for length in value.shape) > 1 or value.ndim > 2:
         raise ValueError("Grouping vector is required")
     if value.dtype.kind not in "buifcUSmM":

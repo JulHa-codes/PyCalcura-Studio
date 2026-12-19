@@ -21,7 +21,9 @@ _COLOR_METHODS = _LINE_METHODS | {"bar", "barh", "stairs", "fill_between", "scat
 _KIND = {"plot": "Line", "step": "Stair", "errorbar": "ErrorBar", "axvline": "ConstantLine",
          "axhline": "ConstantLine", "bar": "Bar", "barh": "Bar", "stairs": "Histogram",
          "fill_between": "Area", "scatter": "Scatter", "stem": "Stem", "plot_surface": "Surface",
-         "plot_wireframe": "Surface", "contour": "Contour", "contourf": "Contour", "imshow": "Image"}
+         "plot_wireframe": "Surface", "plot_trisurf": "Patch", "_polygons": "Patch", "bar3d": "Bar3",
+         "_boxes": "BoxChart", "_streams": "Stream", "quiver": "Quiver", "fill": "Patch", "text": "Text",
+         "pcolormesh": "Surface", "pie": "Pie", "contour": "Contour", "contourf": "Contour", "imshow": "Image"}
 
 
 def _hex(value):
@@ -38,7 +40,7 @@ def _ticks(values, label):
         if values.casefold() != "auto":
             raise ValueError(f"{label} must be increasing numbers or 'auto'")
         return None
-    points = vector(values, label)
+    points = vector([] if values is None else values, label)
     if not np.isfinite(points).all() or np.any(np.diff(points) <= 0):
         raise ValueError(f"{label} must be finite and strictly increasing")
     return tuple(float(v) for v in points)
@@ -49,6 +51,10 @@ def _labels(values, label):
         if values.casefold() == "auto":
             return None
         values = [values]
+    elif isinstance(values, np.ndarray) and values.dtype.kind in "biuf":
+        values = [format(float(v), "g") for v in values.ravel(order="F")]
+    elif not isinstance(values, (list, tuple, np.ndarray)):
+        values = [format(values, "g") if isinstance(values, (int, float)) else values]
     labels = [str(v) for v in (values.tolist() if isinstance(values, np.ndarray) else values)]
     return tuple(labels)
 
@@ -59,7 +65,11 @@ class PlotEditing:
     # ------------------------------------------------------------------ tick commands
 
     def _tick_command(self, store, dim, value, label, parse):
-        axes = self._axes()
+        axes = self._axes() if dim == 1 else self._shared_axes()
+        if store == "ticks" and not isinstance(value, str):
+            from .plots import _plain_dates
+
+            value = _plain_dates((value,))[0][0]
         mapping = getattr(axes, store)
         if value is None:
             return list(mapping[dim]) if mapping.get(dim) is not None else self._tick_query(store, dim)
@@ -76,7 +86,12 @@ class PlotEditing:
         canvas = self._current()
         fig, panels = render(canvas, dpi=72)
         fig.canvas.draw()
-        axis = (panels[canvas.panel].xaxis, panels[canvas.panel].yaxis)[dim]
+        current = panels[canvas.panel]
+        if dim == 1 and self._axes() is not self._shared_axes():
+            current = next(a for a in fig.axes if a is not current and a.bbox.bounds == current.bbox.bounds)
+        axis = (current.xaxis, current.yaxis, getattr(current, "zaxis", None))[dim]
+        if axis is None:
+            raise ValueError("Z ticks require 3-D axes")
         if store == "ticks":
             low, high = sorted(axis.get_view_interval())
             return [float(v) for v in axis.get_ticklocs() if low - 1e-12 <= v <= high + 1e-12]
@@ -138,7 +153,7 @@ class PlotEditing:
 
         Example: plot([1, 3, 2]); box('off')
         """
-        axes = self._axes()
+        axes = self._shared_axes()
         axes.box = switched(state, axes.box)
         self._changed(self._current())
 
@@ -188,6 +203,7 @@ class PlotEditing:
         method = item.method if isinstance(item, Artist) else "plot"
         style = item.options if isinstance(item, Artist) else item.style
         name = style.get("label") or ""
+        name = "" if name == "_hidden" else name
         if legend and index < len(legend):
             name = name or legend[index]
         info = {"index": index, "kind": _KIND.get(method, method), "name": name, "visible": item.visible,
@@ -214,11 +230,11 @@ class PlotEditing:
         elif hasattr(handle, "patches") and handle.patches:
             info["color"] = _hex(handle.patches[0].get_facecolor())
         elif hasattr(handle, "get_facecolor"):
-            colors = handle.get_facecolor()
+            colors = np.atleast_2d(handle.get_facecolor())
             if len(colors) and not getattr(item, "colormapped", False):
                 info["color"] = _hex(colors[0])
             if hasattr(handle, "get_edgecolor") and info["color"] in (None, "#000000"):
-                edges = handle.get_edgecolor()
+                edges = np.atleast_2d(handle.get_edgecolor())
                 if len(edges):
                     info["color"] = _hex(edges[0])
         return info
@@ -445,7 +461,9 @@ class PlotEditing:
     @staticmethod
     def _image_value(item, x, y):
         data = item.args[0]
-        left, right, bottom, top = item.options["extent"]
+        if data.ndim != 2:
+            return None
+        left, right, bottom, top = item.options.get("extent", (-0.5, data.shape[1] - 0.5, data.shape[0] - 0.5, -0.5))
         rows, columns = data.shape
         if not (min(left, right) <= x <= max(left, right) and min(top, bottom) <= y <= max(top, bottom)):
             return None

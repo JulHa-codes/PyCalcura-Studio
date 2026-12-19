@@ -48,6 +48,10 @@ def _parse(text):
 
 def _expr(value):
     sp = _sp()
+    from .text_chars_m26 import char_text
+
+    if isinstance(value, np.ndarray) and isinstance(char_text(value), str):
+        value = char_text(value)
     if isinstance(value, str):
         return _parse(value)
     if isinstance(value, (bool, np.bool_)):
@@ -210,6 +214,9 @@ def subs(f, old=None, new=None):
 
     Example: x = sym('x'); subs(x**2 + 1, x, 3)
     """
+    from .container_types_m26 import CellArray
+
+    old, new = (list(v.ravel(order="F")) if isinstance(v, CellArray) else v for v in (old, new))
     f = _expr(f)
     if isinstance(old, dict):
         pairs = [(_expr(k), _expr(v)) for k, v in old.items()]
@@ -303,6 +310,7 @@ def taylor(f, x=None, a=0, *, Order=6):
     sp = _sp()
     f = _expr(f)
     x = _default_variable(f) if x is None else _expr(x)
+    Order = int(Order) if isinstance(Order, (float, np.floating)) and float(Order).is_integer() else Order
     if not isinstance(Order, (int, np.integer)) or Order < 1:
         raise ValueError("Order must be a positive integer")
     return _map(f, lambda e: sp.series(e, x, _expr(a), int(Order)).removeO())
@@ -453,13 +461,16 @@ def iztrans(F, z=None, n=None):
 
 
 def _equations(eqs):
+    if isinstance(eqs, np.ndarray):
+        eqs = list(eqs.ravel(order="F"))
     items = eqs if isinstance(eqs, (list, tuple)) else [eqs]
     return [_expr(item) for item in items]
 
 
-def solve(eqs, *variables):
+def solve(eqs, *variables, nargout=1):
     """Solve equations or systems symbolically. One variable gives a list of solutions;
-    several give a dict from variable name to solution(s). Equations may be strings.
+    several give a dict from variable name to solution(s), or with nargout one output per
+    variable. Equations may be strings.
 
     Example: x = sym('x'); solve(eq(x**2, 4), x)
     """
@@ -478,6 +489,10 @@ def solve(eqs, *variables):
     for variable in names:
         values = [s[variable] for s in solutions if variable in s]
         result[str(variable)] = values[0] if len(values) == 1 else values
+    if nargout >= 2:
+        if nargout != len(result):
+            raise ValueError("Ask for as many outputs as there are variables")
+        return tuple(sp.Matrix(v) if isinstance(v, list) else v for v in result.values())
     return result
 
 

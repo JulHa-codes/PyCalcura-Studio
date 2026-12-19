@@ -2,7 +2,7 @@
 
 Only plain open() calls on the given path are used; relative names resolve against
 the session directory (the session changes into it while a script runs).
-Spreadsheet export and import (xlsread, .xlsx writers) and textscan are not provided.
+Spreadsheets are written through the spreadsheet module.
 """
 
 import calendar
@@ -19,7 +19,8 @@ import numpy as np
 _DELIMITERS = {"comma": ",", "tab": "\t", "space": " ", "semi": ";", "semicolon": ";", "bar": "|",
                "\\t": "\t", ",": ",", "\t": "\t", " ": " ", ";": ";", "|": "|"}
 _SPREADSHEETS = {".xls", ".xlsx", ".xlsm", ".xlsb", ".ods"}
-_IMAGE_SUFFIXES = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".bmp": "BMP"}
+_IMAGE_SUFFIXES = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".bmp": "BMP", ".tif": "TIFF", ".tiff": "TIFF",
+                   ".gif": "GIF"}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -357,25 +358,53 @@ def importdata(filename, delimiter=None, headerlines=None):
 
 # --------------------------------------------------------------------------- writing text
 
-def writematrix(A, filename, *, Delimiter=",", WriteMode="overwrite"):
-    """Write a matrix to a delimited text file (extension .txt is added when missing).
+def _write_sheet(filename, grid, Sheet, Range, WriteMode):
+    """Write rows to an .xlsx sheet; False for the name of a text file."""
+    from .spreadsheet_m41 import is_spreadsheet, parse_range, write_cells
+
+    if not is_spreadsheet(_filename(filename)):
+        if Sheet is not None or Range is not None:
+            raise ValueError("Sheet and Range need an .xlsx file")
+        return False
+    mode = str(WriteMode).casefold()
+    if mode not in ("inplace", "overwrite", "overwritesheet", "append", "replacefile"):
+        raise ValueError("WriteMode must be 'inplace', 'overwritesheet', 'append' or 'replacefile'")
+    name = os.path.abspath(os.path.expanduser(_filename(filename)))
+    if mode == "replacefile" and os.path.exists(name):
+        os.remove(name)
+    row, column = (0, 0) if Range is None else parse_range(str(Range))[:2]
+    write_cells(name, grid(), Sheet, (row or 0, column or 0), replace=mode == "overwritesheet", append=mode == "append")
+    return True
+
+
+def writematrix(A, filename="matrix.txt", *, Delimiter=",", WriteMode="overwrite", Sheet=None, Range=None):
+    """Write a matrix to a delimited text file (extension .txt is added when missing) or an .xlsx sheet.
 
     Options: Delimiter ('comma', 'tab', 'space', 'semi', 'bar' or a character),
-    WriteMode ('overwrite' or 'append').
+    WriteMode ('overwrite' or 'append'). Spreadsheets take Sheet (name or number), Range (the
+    first cell, such as 'B2') and the modes 'inplace', 'overwritesheet', 'append' and 'replacefile'.
 
     Example: f = tempname() + '.csv'; writematrix([[1, 2.5], [3, 4]], f)
     """
+    from .spreadsheet_m41 import grid_of
+
+    if _write_sheet(filename, lambda: grid_of(A), Sheet, Range, WriteMode):
+        return
     delimiter = _delimiter(Delimiter)
     _emit(_write_name(filename), _rows(A, delimiter), delimiter, _mode(WriteMode))
 
 
-def writecell(C, filename, *, Delimiter=",", WriteMode="overwrite"):
-    """Write a cell array of numbers and text to a delimited text file.
+def writecell(C, filename="cell.txt", *, Delimiter=",", WriteMode="overwrite", Sheet=None, Range=None):
+    """Write a cell array of numbers and text to a delimited text file or an .xlsx sheet.
 
-    Options: Delimiter and WriteMode as for writematrix.
+    Options: Delimiter, WriteMode, Sheet and Range as for writematrix.
 
     Example: f = tempname() + '.csv'; writecell([['name', 'value'], ['a', 1]], f)
     """
+    from .spreadsheet_m41 import grid_of
+
+    if _write_sheet(filename, lambda: grid_of(C), Sheet, Range, WriteMode):
+        return
     delimiter = _delimiter(Delimiter)
     array = np.asarray(C, dtype=object)
     if array.ndim == 1:
@@ -383,12 +412,12 @@ def writecell(C, filename, *, Delimiter=",", WriteMode="overwrite"):
     _emit(_write_name(filename), _rows(array, delimiter), delimiter, _mode(WriteMode))
 
 
-def writetable(T, filename, *, Delimiter=",", WriteVariableNames=True, WriteRowNames=False,
-               WriteMode="overwrite"):
-    """Write a table to a delimited text file, with a header line of variable names.
+def writetable(T, filename="table.txt", *, Delimiter=",", WriteVariableNames=None, WriteRowNames=False,
+               WriteMode="overwrite", Sheet=None, Range=None, FileType=None, QuoteStrings=None):
+    """Write a table to a delimited text file or an .xlsx sheet, with a header line of variable names.
 
-    Options: Delimiter, WriteVariableNames (default true), WriteRowNames (default
-    false) and WriteMode ('overwrite' or 'append').
+    Options: Delimiter, WriteVariableNames (default true, false when appending), WriteRowNames (default
+    false), WriteMode, Sheet and Range as for writematrix.
 
     Example: f = tempname() + '.csv'; writetable(table([1, 2], ['a', 'b'], VariableNames=['n', 's']), f)
     """
@@ -396,6 +425,8 @@ def writetable(T, filename, *, Delimiter=",", WriteVariableNames=True, WriteRowN
 
     if not istable(T):
         raise TypeError("A table is required")
+    if WriteVariableNames is None:
+        WriteVariableNames = str(WriteMode).casefold() != "append"
     delimiter = _delimiter(Delimiter)
     columns, names = [], []
     for name, column in zip(T.names, T.columns):
@@ -407,6 +438,20 @@ def writetable(T, filename, *, Delimiter=",", WriteVariableNames=True, WriteRowN
         for index in range(column.shape[1]):
             columns.append(column[:, index])
             names.append(name if column.shape[1] == 1 else f"{name}_{index + 1}")
+
+    def grid():
+        from .spreadsheet_m41 import grid_of
+
+        cells = [[grid_of(column[r])[0][0] if not isinstance(column[r], np.generic) else grid_of([column[r]])[0][0]
+                  for column in columns] for r in range(T.row_count)]
+        head = list(names)
+        if WriteRowNames and T.row_names is not None:
+            cells = [[str(T.row_names[r]), *row] for r, row in enumerate(cells)]
+            head.insert(0, "Row")
+        return ([head] if WriteVariableNames else []) + cells
+
+    if _write_sheet(filename, grid, Sheet, Range, WriteMode):
+        return
     rows = [[_format(column[r], delimiter) for column in columns] for r in range(T.row_count)]
     if WriteRowNames and T.row_names is not None:
         rows = [[_format(T.row_names[r], delimiter)] + row for r, row in enumerate(rows)]
@@ -505,23 +550,31 @@ def _image_format(filename):
     name = _filename(filename)
     suffix = Path(name).suffix.casefold()
     if suffix not in _IMAGE_SUFFIXES:
-        raise ValueError("Only .png, .jpg, .jpeg and .bmp image files are supported")
+        raise ValueError("Only .png, .jpg, .jpeg, .bmp, .tif, .tiff and .gif image files are supported")
     return name, _IMAGE_SUFFIXES[suffix]
 
 
-def imread(filename):
-    """Read a PNG, JPEG or BMP image as uint8 (uint16 for 16-bit grayscale PNG, logical for 1-bit).
+def imread(filename, index=1, *, nargout=1):
+    """Read a PNG, JPEG, BMP, TIFF or GIF image as uint8 (uint16 for 16-bit grayscale, logical for 1-bit).
 
     Grayscale files give an m-by-n array and color files m-by-n-by-3. Alpha channels are
-    dropped, indexed images are expanded to RGB, and 16-bit color is reduced to uint8.
+    dropped, indexed images are expanded to RGB, and 16-bit color is reduced to uint8. index selects
+    an image of a TIFF or GIF file. nargout=2 returns indexed images with their color map.
 
     Example: f = tempname() + '.png'; imwrite([[0.0, 0.5], [1.0, 0.25]], f); A = imread(f)
     """
     Image = _pillow()
     name, kind = _image_format(filename)
     with Image.open(name, formats=[kind]) as image:
+        if np.ndim(index) == 0 and not isinstance(index, str) and int(index) > 1:
+            image.seek(int(index) - 1)
         image.load()
         mode = image.mode
+        if nargout == 2:
+            if mode == "P":
+                palette = np.asarray(image.getpalette("RGB"), dtype=float).reshape(-1, 3) / 255
+                return np.asarray(image, dtype=np.uint8), palette
+            return imread(filename, index), np.zeros((0, 0))
         if mode == "1":
             return np.asarray(image, dtype=bool)
         if mode in ("I;16", "I;16L", "I;16B", "I"):
@@ -534,8 +587,46 @@ def imread(filename):
         return np.asarray(image.convert("RGB"), dtype=np.uint8)
 
 
-def imwrite(A, filename, *, Quality=75):
-    """Write a grayscale or RGB array to a PNG, JPEG or BMP file.
+def _write_indexed(Image, array, colors, name, kind, WriteMode, DelayTime, LoopCount):
+    """Write an indexed image; GIF files can be extended by further images."""
+    from .spreadsheet_m41 import _name
+
+    if array.ndim != 2:
+        raise ValueError("Indexed images have two dimensions")
+    positions = array.astype(int) - (0 if array.dtype.kind in "ub" else 1)
+    if not positions.size or positions.min() < 0 or positions.max() >= min(len(colors), 256):
+        raise ValueError("Indices must refer to rows of the color map, which may have up to 256 colors")
+    image = Image.fromarray(positions.astype(np.uint8)).convert("P")
+    image.putpalette(np.round(np.clip(colors[:256], 0, 1) * 255).astype(np.uint8).tobytes())
+    if kind != "GIF":
+        (image.convert("RGB") if kind == "JPEG" else image).save(name, format=kind)
+        return
+    frames, delays, loop = [], [], None if LoopCount is None else 0 if np.isinf(LoopCount) else int(LoopCount)
+    if (_name(WriteMode) or "overwrite").casefold() == "append" and os.path.exists(name):
+        with Image.open(name, formats=["GIF"]) as old:
+            loop = old.info.get("loop") if loop is None else loop
+            for position in range(getattr(old, "n_frames", 1)):
+                old.seek(position)
+                delays.append(old.info.get("duration", 0))
+                frames.append(old.convert("RGB"))
+    frames.append(image.convert("RGB"))
+    delays.append(int(round(float(DelayTime) * 1000)))
+    options = {} if loop is None else {"loop": loop}
+    if len(frames) > 1:
+        options.update(save_all=True, append_images=[f.quantize(256) for f in frames[1:]], duration=delays, disposal=1)
+        frames[0] = frames[0].quantize(256)
+    else:
+        frames, options = [image], {**options, "duration": delays[0]}
+    frames[0].save(name, format="GIF", **options)
+
+
+def imwrite(A, *arguments, Quality=75, WriteMode="overwrite", DelayTime=0.5, LoopCount=None, Compression=None,
+            Resolution=None, Mode=None, BitDepth=None, Alpha=None, TransparentColor=None, DisposalMethod=None):
+    """Write a grayscale, RGB or indexed image to a PNG, JPEG, BMP, TIFF or GIF file.
+
+    Call imwrite(A, filename) or, for an indexed image, imwrite(A, map, filename); a format name such as
+    'gif' may follow. WriteMode 'append' adds an image to a GIF animation, whose DelayTime is in seconds
+    and whose LoopCount is inf for endless repetition.
 
     uint8 is written as is, double/single are scaled from [0, 1] to 8 bit, logical becomes
     black and white, and uint16 is kept for grayscale PNG (reduced to 8 bit otherwise).
@@ -543,9 +634,31 @@ def imwrite(A, filename, *, Quality=75):
 
     Example: f = tempname() + '.png'; imwrite([[0.0, 0.5, 1.0]], f)
     """
+    from .spreadsheet_m41 import _name
+
+    colors, rest = None, list(arguments)
+    if rest and _name(rest[0]) is None:
+        colors = np.asarray(rest.pop(0), dtype=float)
+    if not 1 <= len(rest) <= 2:
+        raise TypeError("Supply an image, an optional color map and a file name")
+    filename = _name(rest[0]) or ""
+    if not Path(filename).suffix and len(rest) == 2:
+        filename += "." + _name(rest[1]).lstrip(".")
     Image = _pillow()
     name, kind = _image_format(filename)
     array = np.asarray(A)
+    if colors is not None and colors.size:
+        return _write_indexed(Image, array, colors.reshape(-1, 3), name, kind, WriteMode, DelayTime, LoopCount)
+    if kind == "GIF":
+        from .catalog import numeric_functions
+
+        scaled = array.astype(float) / 255 if array.dtype == np.uint8 else array.astype(float)
+        if array.ndim == 3:
+            indexed, colors = numeric_functions()["rgb2ind"](scaled, 256, nargout=2)
+        else:
+            indexed, colors = np.round(np.clip(scaled, 0, 1) * 255).astype(np.uint8), np.repeat(
+                np.linspace(0, 1, 256)[:, None], 3, axis=1)
+        return _write_indexed(Image, np.asarray(indexed), colors, name, kind, WriteMode, DelayTime, LoopCount)
     if array.ndim == 3 and array.shape[2] == 1:
         array = array[:, :, 0]
     if array.ndim not in (2, 3) or (array.ndim == 3 and array.shape[2] != 3) or array.size == 0:

@@ -10,19 +10,25 @@ PyCalcura Studio is licensed under the BSD 3-Clause License (see [`LICENSE`](LIC
 
 - **Editor, console and workspace** sharing one Python session, with a
   history, search paths, cell execution and a debugger.
-- **More than 2,000 numerical commands** on top of NumPy, SciPy and SymPy:
+- **More than 4,000 numerical commands** on top of NumPy, SciPy and SymPy:
   linear algebra, signal and image processing, statistics, control,
   optimization, finance, geometry, graphs, tables and symbolic math. Enter
   `help("sum")` for the signature and an example of a command.
-- **Plots** with zoom, data tips, an inspector and export of the full data.
+- **Plots** with zoom, data tips, an inspector and export of the full data:
+  lines, bars, histograms, pies, heat maps, vector fields, polar, surface,
+  contour, pseudocolor and image plots, function plots, statistical and
+  control charts, a second y-axis, light, math text and text annotations.
+  Chart objects have properties that can be read and changed.
 - **Block models** in XML: validation, fixed- and variable-step simulation,
   state charts, and export to C11, a Python module or an FMU.
 - **GUI Builder** for windows that run as tkinter scripts.
 - **Optimizer Studio** for curve fitting and constrained minimization, and
   **Network Lab** for training small neural networks. Both write runnable
   Python scripts.
-- **Data exchange** with CSV and spreadsheet import, Level 5 MAT files and
-  workspace files, plus an importer that turns `.m` scripts and function files
+- **Data exchange** with CSV and spreadsheet import, `.xlsx` output, Level 5
+  MAT files, workspace files, JSON, images and GIF animations, WAVE sound, ZIP
+  archives, numbered file channels (`fopen`, `fgetl`, `fread`, `textscan`),
+  folder commands and dialogs, plus an importer that turns `.m` scripts and function files
   (control flow, functions, structs, cells, maps and tables) into editable Python.
 
 ## Repository layout

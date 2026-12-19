@@ -6,6 +6,7 @@ from .catalog import _integer
 from .constrained_optimization import _count, _outputs
 from .curve_fitting import fnval
 from .curve_models import PolynomialCurve, PolynomialFitType, fittype
+from .fit_models_m41 import FitCurve, FitModel
 
 
 def _numeric(values, label):
@@ -225,6 +226,11 @@ def cfit(ftype, *coefficients):
     """
     model = fittype(ftype)
     values = np.asarray(coefficients, dtype=float).reshape(-1)
+    if isinstance(model, FitModel):
+        count = len(model.coefficients)
+        if values.size != count + len(model.problem) or not count:
+            raise ValueError(f"The model needs the values {', '.join((*model.coefficients, *model.problem))}")
+        return FitCurve(model, values[:count], None, 0.0, 1.0, float("nan"), 0, values[count:])
     if values.size != model.degree + 1 or not np.isfinite(values).all():
         raise ValueError(f"A poly{model.degree} fit needs {model.degree + 1} finite coefficients")
     values.flags.writeable = False
@@ -232,9 +238,9 @@ def cfit(ftype, *coefficients):
 
 
 def _model(fun):
-    if isinstance(fun, (PolynomialCurve, PolynomialFitType)) or isinstance(fun, str):
+    if isinstance(fun, (PolynomialCurve, PolynomialFitType, FitCurve, FitModel)) or isinstance(fun, str):
         return fittype(fun)
-    raise ValueError("Supply a polynomial fit object, fit type or 'poly1' to 'poly9'")
+    raise ValueError("Supply a fit object, a fit type or the name of one")
 
 
 def argnames(fun):
@@ -242,7 +248,9 @@ def argnames(fun):
 
     Example: names = argnames(fittype("poly2"))
     """
-    _model(fun)
+    model = _model(fun)
+    if isinstance(model, FitModel):
+        return [*model.coefficients, *model.problem, *model.independent]
     return ["x"]
 
 
@@ -253,8 +261,8 @@ def indepnames(fun):
 
     Example: names = indepnames(fittype("poly2"))
     """
-    _model(fun)
-    return ["x"]
+    model = _model(fun)
+    return list(model.independent) if isinstance(model, FitModel) else ["x"]
 
 
 def dependnames(fun):
@@ -262,17 +270,16 @@ def dependnames(fun):
 
     Example: names = dependnames(fittype("poly2"))
     """
-    _model(fun)
-    return ["y"]
+    model = _model(fun)
+    return [model.dependent] if isinstance(model, FitModel) else ["y"]
 
 
 def numargs(fun):
-    """Return the number of input arguments of a polynomial fit type or fit (always 1).
+    """Return the number of input arguments of a polynomial fit type or fit .
 
     Example: n = numargs(fittype("poly3"))
     """
-    _model(fun)
-    return 1
+    return len(argnames(fun))
 
 
 def numcoeffs(fun):
@@ -280,7 +287,8 @@ def numcoeffs(fun):
 
     Example: n = numcoeffs(fittype("poly3"))
     """
-    return _model(fun).degree + 1
+    model = _model(fun)
+    return len(model.coefficients) if isinstance(model, FitModel) else model.degree + 1
 
 
 def islinear(fun):
@@ -288,8 +296,8 @@ def islinear(fun):
 
     Example: tf = islinear(fittype("poly2"))
     """
-    _model(fun)
-    return True
+    model = _model(fun)
+    return not isinstance(model, FitModel) or model.linear
 
 
 def category(fun):
@@ -297,8 +305,8 @@ def category(fun):
 
     Example: name = category(fittype("poly2"))
     """
-    _model(fun)
-    return "library"
+    model = _model(fun)
+    return model.kind if isinstance(model, FitModel) else "library"
 
 
 def probnames(fun):
@@ -306,8 +314,8 @@ def probnames(fun):
 
     Example: names = probnames(fittype("poly2"))
     """
-    _model(fun)
-    return []
+    model = _model(fun)
+    return list(model.problem) if isinstance(model, FitModel) else []
 
 
 def probvalues(fun):
@@ -315,6 +323,8 @@ def probvalues(fun):
 
     Example: values = probvalues(cfit("poly1", 2, 1))
     """
+    if isinstance(fun, FitCurve):
+        return list(fun.problem)
     if not isinstance(fun, PolynomialCurve):
         raise ValueError("Supply a fitted or constructed polynomial fit object")
     return []
@@ -325,7 +335,10 @@ def formula(fun):
 
     Example: text = formula(fittype("poly2"))
     """
-    degree = _model(fun).degree
+    model = _model(fun)
+    if isinstance(model, FitModel):
+        return model.text
+    degree = model.degree
     terms = [f"p{degree + 1 - k}*x" + (f"^{k}" if k > 1 else "") for k in range(degree, 0, -1)]
     return " + ".join(terms + [f"p{degree + 1}"])
 
@@ -345,6 +358,13 @@ def differentiate(fun, x, *, nargout=1):
     Example: d = differentiate(cfit("poly2", 1, 0, -2), [0, 1, 2])
     """
     count = _count(nargout, 2)
+    if isinstance(fun, FitCurve):
+        points = _numeric(x, "x")
+        step = 1e-4 * np.maximum(np.abs(points), 1e-2 * fun.scale)
+        left, middle, right = fun(points - step), fun(points), fun(points + step)
+        far = fun(points + 2 * step) - fun(points - 2 * step)
+        first = (8 * (np.asarray(right) - left) - far) / (12 * step)
+        return first if count == 1 else (first, (np.asarray(right) - 2 * np.asarray(middle) + left) / step ** 2)
     curve = _polynomial(fun)
     points = _numeric(x, "x")
     z = (points - curve.center) / curve.scale
@@ -363,6 +383,12 @@ def integrate(fun, x, x0):
 
     Example: area = integrate(cfit("poly2", 1, 0, -2), [1, 2], 0)
     """
+    if isinstance(fun, FitCurve):
+        from scipy.integrate import quad
+
+        points, start = _numeric(x, "x"), float(_numeric(x0, "x0").reshape(-1)[0])
+        values = np.array([quad(fun, start, float(v), limit=200)[0] for v in points.ravel()]).reshape(points.shape)
+        return values[()]
     curve = _polynomial(fun)
     points, start = _numeric(x, "x"), _numeric(x0, "x0")
     if start.size != 1:

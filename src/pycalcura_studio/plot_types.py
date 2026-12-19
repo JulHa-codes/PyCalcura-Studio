@@ -119,11 +119,17 @@ def color(value):
     return to_rgba(value)
 
 
+_MARKER_NAMES = {"square": "s", "diamond": "d", "pentagram": "p", "hexagram": "h", "circle": "o", "point": ".",
+                 "plus": "+", "star": "*", "asterisk": "*", "cross": "x"}
+
+
 def line_style(spec=None, **properties):
     result = {}
     if spec is not None:
         if not isinstance(spec, str):
             raise ValueError("LineSpec must be a string")
+        if spec.casefold() in _COLOR_NAMES:
+            spec = _COLOR_NAMES[spec.casefold()]
         tokens = _LINE_SPEC.findall(spec)
         if "".join(tokens) != spec:
             raise ValueError(f"Invalid LineSpec {spec!r}")
@@ -148,8 +154,21 @@ def line_style(spec=None, **properties):
             result["markersize"] = scalar(value, key, minimum=0)
         elif key == "LineStyle" and value in _LINESTYLES:
             result["linestyle"] = value
-        elif key == "Marker" and isinstance(value, str) and (value in tuple(_MARKERS) or value == "none"):
-            result["marker"] = value
+        elif key == "Marker" and isinstance(value, str) and (
+                value in tuple(_MARKERS) or value == "none" or value in _MARKER_NAMES):
+            result["marker"] = _MARKER_NAMES.get(value, value)
+        elif key in ("MarkerFaceColor", "MarkerEdgeColor", "MarkerIndices"):
+            from .plot_style_m41 import marker_options
+
+            name, option = marker_options(key, value)
+            if option is not None:
+                result[name] = option
+        elif key == "HandleVisibility" and value in ("on", "off", "callback"):
+            if value == "off":
+                result["label"] = "_hidden"
+        elif key in ("Clipping", "Tag", "UserData", "AlignVertexCenters", "LineJoin", "ButtonDownFcn", "HitTest",
+                     "PickableParts", "Alpha", "SeriesIndex"):
+            continue  # accepted without an effect on the drawing
         elif key == "DisplayName" and isinstance(value, str):
             result["label"] = value
         else:
@@ -183,6 +202,35 @@ def switched(state, current=False):
     raise ValueError("Use 'on', 'off' or a boolean")
 
 
+def scatter_arguments(options):
+    """Split size, color, 'filled' and LineSpec arguments of scatter commands, which may come in any usual form."""
+    size, paint, filled, style, numbers = 36, None, False, {}, 0
+    for option in options:
+        if isinstance(option, str):
+            key = option.casefold()
+            if key == "filled":
+                filled = True
+            elif option == "":
+                continue
+            elif key in _COLOR_NAMES or key in _COLOR_CODES or key.startswith("#"):
+                paint = option
+            else:
+                try:
+                    style = line_style(option)
+                except ValueError:
+                    paint = option
+                    color(option)
+        elif option is None:
+            numbers += 1
+        elif isinstance(option, (bool, np.bool_)):
+            filled = filled or bool(option)
+        elif numbers == 0:
+            size, numbers = (36 if np.size(option) == 0 else option), 1
+        else:
+            paint = None if np.size(option) == 0 else option
+    return size, style.get("color", paint), filled, style.get("marker")
+
+
 def _scatter_style(size, c, filled, length, name):
     sizes = vector(size, "Marker size")
     if sizes.size not in (1, length) or np.any(~np.isfinite(sizes) | (sizes < 0)):
@@ -198,6 +246,8 @@ def _scatter_style(size, c, filled, length, name):
     if c is None or isinstance(c, str):
         if c is not None:
             options["color"] = color(c)
+        else:
+            options["_auto"] = True
         if not filled:
             options["facecolors"] = "none"
             options["edgecolors"] = options.pop("color", LINE_COLORS[0])
@@ -214,6 +264,7 @@ def _scatter_style(size, c, filled, length, name):
                 options.update(facecolors="none", edgecolors=data.reshape(-1, 3))
         elif data.size == length and (data.ndim == 1 or data.ndim == 2 and 1 in data.shape):
             options["c"] = data.ravel()
+            options["_open"] = not filled
             mapped = True
         else:
             raise ValueError("Supply one RGB color, RGB rows or one color value per point")
@@ -256,77 +307,205 @@ def _grid_centers(value, length):
 class PlotTypes:
     """Chart constructors bound by PlotStore to the current axes."""
 
-    def scatter(self, x, y, s=36, c=None, filled=False, *, DisplayName=""):
+    def _scatter(self, points, s, c, filled, more, name, properties, spatial):
+        from .plot_style_m41 import style_items
+
+        size, paint, full, marker = scatter_arguments((s, c, filled, *more))
+        options, mapped = _scatter_style(size, paint, full, points[0].size, name)
+        if marker not in (None, "none"):
+            options["marker"] = marker
+            if marker == "." and options.get("facecolors") == "none":
+                options["facecolors"] = options["edgecolors"]
+        if {"MarkerFaceColor", "MarkerEdgeColor", "Color", "CData"} & properties.keys():
+            options.pop("_auto", None)
+        self._add(style_items([Artist("scatter", points, options, mapped)], properties), spatial=spatial)
+
+    def scatter(self, x, y, s=36, c=None, filled=False, *more, DisplayName="", **properties):
         """Plot paired vectors with optional marker areas and colors.
+
+        Further arguments may be 'filled' and a marker such as 'x' or 'r*'. Accepts MarkerFaceColor,
+        MarkerEdgeColor, MarkerFaceAlpha, LineWidth and Marker.
 
         Example: scatter([1, 2, 3], [4, 2, 5], 48, 'blue', 'filled')
         """
-        points = equal_vectors(x, y)
-        options, mapped = _scatter_style(s, c, filled, points[0].size, DisplayName)
-        self._add([Artist("scatter", points, options, mapped)])
+        from .plots import _plain_dates
 
-    def scatter3(self, x, y, z, s=36, c=None, filled=False, *, DisplayName=""):
+        (x, y), dates = _plain_dates((x, y))
+        self._scatter(equal_vectors(*_paired(x, y)), s, c, filled, more, DisplayName, properties, False)
+        for dim in dates:
+            self._shared_axes().date_ticks.setdefault(dim, "auto")
+
+    def scatter3(self, x, y, z, s=36, c=None, filled=False, *more, DisplayName="", **properties):
         """Plot spatial points with optional marker areas and colors.
+
+        Accepts the same marker arguments and properties as scatter.
 
         Example: scatter3([1, 2, 3], [0, 2, 0], [2, 5, 1], 48, 'blue', 'filled')
         """
-        points = equal_vectors(x, y, z)
-        options, mapped = _scatter_style(s, c, filled, points[0].size, DisplayName)
-        self._add([Artist("scatter", points, options, mapped)], spatial=True)
+        self._scatter(equal_vectors(*_paired(x, y, z)), s, c, filled, more, DisplayName, properties, True)
 
-    def plot3(self, x, y, z, LineSpec=None, **properties):
-        """Plot three real vectors as a spatial line, with optional line styling.
+    def plot3(self, x, y, z, LineSpec=None, *more, **properties):
+        """Plot real vectors or matrix columns as spatial lines, with optional line styling.
+
+        Several X, Y, Z groups may follow each other, each with its own LineSpec.
 
         Example: t = linspace(0, 8, 120); plot3(cos(t), sin(t), t, '--b')
         """
-        self._add([Artist("plot", equal_vectors(x, y, z), line_style(LineSpec, **properties))], spatial=True)
+        args = [x, y, z, *(() if LineSpec is None and not more else (LineSpec,)), *more]
+        items = []
+        while args:
+            if len(args) < 3 or any(isinstance(a, str) for a in args[:3]):
+                raise ValueError("Supply X, Y, Z groups with an optional LineSpec after each group")
+            points = [numeric(a).astype(float) for a in args[:3]]
+            del args[:3]
+            spec = args.pop(0) if args and (args[0] is None or isinstance(args[0], str)) else None
+            style = line_style(spec, **properties)
+            if any(p.ndim == 2 and 1 not in p.shape for p in points):
+                count = next(p.shape[0] for p in points if p.ndim == 2 and 1 not in p.shape)
+                points = [p if p.ndim == 2 and 1 not in p.shape else p.reshape(-1, 1) for p in points]
+                if any(p.shape[0] != count for p in points):
+                    raise ValueError("Plot vectors must have equal lengths")
+                columns = np.broadcast_arrays(*points)
+                items += [Artist("plot", tuple(c[:, k].copy() for c in columns), dict(style))
+                          for k in range(columns[0].shape[1])]
+            else:
+                items.append(Artist("plot", equal_vectors(*points), style))
+        self._add(items, spatial=True)
 
-    def _bars(self, x_or_y, y, width, horizontal):
-        pairs = list(line_pairs(x_or_y, y))
-        proportion = scalar(width, "Bar width", minimum=0, strict=True)
+    def _bars(self, arguments, width, properties, horizontal):
+        from .plot_style_m41 import style_items
+
+        args, layout, paint = list(arguments), "grouped", None
+        texts = [a for a in args if isinstance(a, str)]
+        args = [a for a in args if not isinstance(a, str)]
+        for option in texts:
+            if option in ("grouped", "stacked", "hist", "histc"):
+                layout = option
+            else:
+                paint = color(option)
+        names = None
+        if len(args) > 1:
+            args[0], names = _categories(args[0])
+        if len(args) > 1 and np.size(args[-1]) == 1 and (len(args) == 3 or np.size(args[0]) > 1):
+            width = args.pop()
+        if len(args) not in (1, 2):
+            raise ValueError("Use bar(y), bar(x, y) or bar(x, y, width)")
+        base = scalar(properties.pop("BaseValue", 0), "BaseValue")
+        width = properties.pop("BarWidth", width)
+        layout = properties.pop("BarLayout", layout)
+        if str(properties.pop("Horizontal", "off")).casefold() in ("on", "true", "1"):
+            horizontal = True
+        if len(args) == 2 and np.size(args[0]) == 1 and np.ndim(args[1]) == 2 and np.shape(args[1])[0] == 1:
+            args[1] = np.asarray(args[1])  # one group of several bars
+            position = float(np.ravel(args[0])[0])
+            pairs = [(np.array([position]), np.array([float(v)])) for v in args[1].ravel()]
+        else:
+            pairs = list(line_pairs(*args))
+        proportion = 1.0 if layout in ("hist", "histc") else scalar(width, "Bar width", minimum=0, strict=True)
+        stacked = layout == "stacked"
+        groups = 1 if stacked else len(pairs)
+        above = below = 0.0
         items = []
         for i, (x, data) in enumerate(pairs):
             ordered = np.sort(x)
             if not np.isfinite(x).all() or np.any(np.diff(ordered) == 0):
                 raise ValueError("Bar positions must be finite and distinct")
             spacing = float(np.min(np.diff(ordered))) if x.size > 1 else 1.
-            step = spacing * proportion / len(pairs)
-            centered = x + step * (i - (len(pairs) - 1) / 2)
+            step = spacing * proportion / groups
+            centered = x if stacked else x + step * (i - (groups - 1) / 2)
+            if layout == "histc":
+                centered = centered + spacing / 2
             name, dimension = ("barh", "height") if horizontal else ("bar", "width")
-            items.append(Artist(name, (centered, data), {dimension: step}))
-        self._add(items)
+            options = {dimension: step}
+            if stacked:
+                values = np.nan_to_num(data)
+                start = np.where(values >= 0, above, below) + base
+                above, below = above + np.maximum(values, 0), below + np.minimum(values, 0)
+                options["left" if horizontal else "bottom"] = start
+            elif base:
+                data = data - base
+                options["left" if horizontal else "bottom"] = base
+            if paint is not None:
+                options["facecolor"] = paint
+            items.append(Artist(name, (centered, data), options))
+        if str(properties.get("FaceColor", "")) == "flat" and "CData" not in properties:
+            properties = {k: v for k, v in properties.items() if k != "FaceColor"}
+        labels = properties.pop("DisplayName", None)
+        if labels is not None:
+            for item, label in zip(items, [labels] * len(items) if isinstance(labels, str) else labels):
+                item.options["label"] = str(label)
+        self._add(style_items(items, properties))
+        if names is not None:
+            axes, dim = self._shared_axes(), 1 if horizontal else 0
+            axes.ticks[dim] = tuple(float(v) for v in range(1, len(names) + 1))
+            axes.ticklabels[dim] = tuple(names)
+            axes.chart, axes.chart_ticks = "bar", True
 
-    def bar(self, x_or_y, y=None, *, width=0.8):
+    def bar(self, x_or_y, y=None, *options, width=0.8, **properties):
         """Draw vertical bars, grouping matrix columns at each position.
+
+        Options are a bar width, 'stacked', and a color; accepts FaceColor, EdgeColor, FaceAlpha,
+        LineWidth, BarWidth, BaseValue and DisplayName. Names instead of x values label the bars.
 
         Example: bar([1, 2, 3], [[3, 4], [2, 1], [5, 6]])
         """
-        self._bars(x_or_y, y, width, False)
+        self._bars([x_or_y, *(() if y is None else (y,)), *options], width, properties, False)
 
-    def barh(self, x_or_y, y=None, *, width=0.8):
+    def barh(self, x_or_y, y=None, *options, width=0.8, **properties):
         """Draw horizontal bars, grouping matrix columns at each position.
+
+        Accepts the same options and properties as bar.
 
         Example: barh([4, 2, 5])
         """
-        self._bars(x_or_y, y, width, True)
+        self._bars([x_or_y, *(() if y is None else (y,)), *options], width, properties, True)
 
-    def histogram(self, data, bins="auto", *, Normalization="count"):
+    def histogram(self, data, bins="auto", *, Normalization="count", BinWidth=None, BinEdges=None, NumBins=None,
+                  BinLimits=None, DisplayStyle="bar", Orientation="vertical", BinMethod=None, **properties):
         """Plot a histogram with a bin count, explicit edges or automatic bins.
 
-        Use count, probability, percentage, pdf, countdensity, cumcount or cdf.
+        Use count, probability, percentage, pdf, countdensity, cumcount or cdf. BinWidth, BinLimits,
+        DisplayStyle='stairs' and the bar properties FaceColor, EdgeColor and FaceAlpha are optional.
+        Texts and categories are counted by name.
 
         Example: histogram([1, 1, 2, 3, 5, 5], 4, Normalization='probability')
         """
+        from .plot_style_m41 import style_items
+
+        positions, names = _categories(data)
+        if names is not None:
+            counts = np.bincount(np.asarray(positions, dtype=int), minlength=len(names) + 1)[1:].astype(float)
+            if Normalization in ("probability", "pdf", "percentage"):
+                counts *= (100 if Normalization == "percentage" else 1) / max(counts.sum(), 1)
+            self._bars([tuple(names), counts], 0.9, properties, Orientation == "horizontal")
+            return
         values = numeric(data).astype(float, copy=False).ravel()
         total = values.size
         values = values[np.isfinite(values)]
+        bins = BinEdges if BinEdges is not None else NumBins if NumBins is not None else bins
+        if BinLimits is not None:
+            low, high = vector(BinLimits, "BinLimits")
+            values = values[(values >= low) & (values <= high)]
+        if BinWidth is not None:
+            step = scalar(BinWidth, "BinWidth", minimum=0, strict=True)
+            low, high = (low, high) if BinLimits is not None else (
+                (values.min(), values.max()) if values.size else (0., 1.))
+            start = low if BinLimits is not None else np.floor(low / step) * step
+            bins = start + step * np.arange(max(1, int(np.ceil((high - start) / step - 1e-9))) + 1)
+            if bins[-1] <= high and BinLimits is None:
+                bins = np.append(bins, bins[-1] + step)
         if not isinstance(bins, str):
             given = numeric(bins, "Bins")
             bins = _integer(scalar(given, "Bin count"), 1, "Bin count") if given.size == 1 else vector(given)
-            if isinstance(bins, np.ndarray) and (bins.size < 2 or not np.isfinite(bins).all()
-                                                 or np.any(np.diff(bins) <= 0)):
+            if isinstance(bins, np.ndarray) and (bins.size < 2 or np.isnan(bins).any() or np.any(np.diff(bins) <= 0)):
                 raise ValueError("Bin edges must be finite and strictly increasing")
-        counts, edges = np.histogram(values, bins)
+            if isinstance(bins, np.ndarray) and np.isinf(bins).any():
+                inner = bins[np.isfinite(bins)]
+                step = float(np.min(np.diff(inner))) if inner.size > 1 else 1.0
+                bins = bins.copy()
+                bins[0] = min(inner[0] - step, values.min(initial=inner[0])) if np.isinf(bins[0]) else bins[0]
+                bins[-1] = max(inner[-1] + step, values.max(initial=inner[-1])) if np.isinf(bins[-1]) else bins[-1]
+        counts, edges = np.histogram(values, bins, range=None if BinLimits is None else (low, high))
         if Normalization not in ("count", "probability", "percentage", "pdf", "countdensity", "cumcount", "cdf"):
             raise ValueError("Unsupported histogram normalization")
         if Normalization in ("cumcount", "cdf"):
@@ -337,7 +516,10 @@ class PlotTypes:
                 counts *= 100
         if Normalization in ("pdf", "countdensity"):
             counts = counts / np.diff(edges)
-        self._add([Artist("stairs", (counts, edges), {"fill": True, "alpha": 0.8})])
+        options = {"fill": DisplayStyle != "stairs", "alpha": 0.8}
+        if Orientation == "horizontal":
+            options["orientation"] = "horizontal"
+        self._add(style_items([Artist("stairs", (counts, edges), options)], properties))
 
     def stairs(self, x_or_y, y=None, LineSpec=None, **properties):
         """Draw a right-continuous stairstep plot from vectors or matrix columns.
@@ -349,43 +531,79 @@ class PlotTypes:
         style = line_style(LineSpec, **properties)
         self._add([Artist("step", (x, v), {"where": "post", **style}) for x, v in line_pairs(x_or_y, y)])
 
-    def stem(self, x_or_y, y=None, *, filled=False):
+    def stem(self, x_or_y, y=None, *options, filled=False, BaseValue=0, **properties):
         """Draw discrete samples as stems from zero, with optional filled markers.
+
+        Options are 'filled' and a LineSpec; accepts the properties of plot and BaseValue.
 
         Example: stem([1, 2, 4], [0, 3, 2], filled=True)
         """
+        if isinstance(y, str):
+            y, options = None, (y, *options)
+        spec = None
+        for option in options:
+            if option == "filled":
+                filled = True
+            else:
+                spec = option
         if not isinstance(filled, (bool, np.bool_)):
             raise ValueError("filled must be a boolean")
-        self._add([Artist("stem", (x, v), {"markerfmt": "C0o", "basefmt": "gray",
-                                           "_filled": bool(filled)}) for x, v in line_pairs(x_or_y, y)])
+        style = line_style(spec, **properties)
+        if style.get("linestyle") == "none" and "LineStyle" not in properties:
+            del style["linestyle"]
+        self._add([Artist("stem", (x, v), {"basefmt": "gray", "_filled": bool(filled), **style,
+                                           **({"bottom": scalar(BaseValue, "BaseValue")} if BaseValue else {})})
+                   for x, v in line_pairs(x_or_y, y)])
 
-    def errorbar(self, x_or_y, y_or_error, error=None, positive=None, LineSpec=None, **properties):
+    def errorbar(self, x_or_y, y_or_error, error=None, positive=None, *more, LineSpec=None, CapSize=3, **properties):
         """Plot symmetric or asymmetric vertical errors around data points.
 
-        Use errorbar(y, e), errorbar(x, y, e), or errorbar(x, y, lo, hi).
+        Use errorbar(y, e), errorbar(x, y, e), or errorbar(x, y, lo, hi), followed by 'horizontal' or
+        'both' for other directions and by a LineSpec.
 
         Example: errorbar([1, 2, 3], [4, 5, 3], [0.3, 0.4, 0.2], LineSpec='o-')
         """
-        if error is None:
-            v, lower = vector(x_or_y), vector(y_or_error, "Error sizes")
-            x = np.arange(1, v.size + 1)
+        args = [a for a in (x_or_y, y_or_error, error, positive, *more) if a is not None]
+        direction = "vertical"
+        while args and isinstance(args[-1], str):
+            word = args.pop()
+            if word in ("horizontal", "vertical", "both"):
+                direction = word
+            else:
+                LineSpec = word
+        if len(args) == 2:
+            v, lower = vector(args[0]), vector(args[1], "Error sizes")
+            x, upper = np.arange(1, v.size + 1), lower
+            sizes = [lower]
+        elif len(args) in (3, 4, 6):
+            x, v = equal_vectors(args[0], args[1])
+            sizes = [vector(a, "Error sizes") for a in args[2:]]
         else:
-            x, v = equal_vectors(x_or_y, y_or_error)
-            lower = vector(error, "Error sizes")
-        upper = lower if positive is None else vector(positive, "Positive error sizes")
-        if any(e.size not in (1, v.size) or np.any(e < 0) for e in (lower, upper)):
+            raise ValueError("Use errorbar(y, e), errorbar(x, y, e) or errorbar(x, y, lo, hi)")
+        if any(e.size not in (0, 1, v.size) or np.any(e < 0) for e in sizes):
             raise ValueError("Supply nonnegative scalar or per-point error sizes")
-        extent = np.broadcast_to(lower, v.shape) if positive is None else np.vstack(
-            (np.broadcast_to(lower, v.shape), np.broadcast_to(upper, v.shape)))
-        options = line_style(LineSpec, **properties)
-        self._add([Artist("errorbar", (x, v), {"yerr": extent, "capsize": 3, **options})])
+        sizes = [np.broadcast_to(e if e.size else np.zeros(1), v.shape) for e in sizes]
+        extents = [sizes[0] if len(sizes) == 1 else np.vstack(sizes[:2])]
+        extents.append(np.vstack(sizes[2:]) if len(sizes) == 4 else extents[0])
+        options = {"capsize": scalar(CapSize, "CapSize", minimum=0), **line_style(LineSpec, **properties)}
+        if direction in ("vertical", "both") or len(sizes) == 4:
+            options["yerr"] = extents[0]
+        if direction in ("horizontal", "both") or len(sizes) == 4:
+            options["xerr"] = extents[1]
+        self._add([Artist("errorbar", (x, v), options)])
 
-    def area(self, x_or_y, y=None, *, BaseValue=0):
+    def area(self, x_or_y, y=None, base=None, *, BaseValue=0, **properties):
         """Fill to a baseline for vectors or stack the columns of a matrix.
+
+        Accepts FaceColor, FaceAlpha, EdgeColor, LineWidth and DisplayName.
 
         Example: area([1, 2, 4], [[1, 2], [3, 1], [2, 1]])
         """
-        base = scalar(BaseValue, "BaseValue")
+        from .plot_style_m41 import style_items
+
+        if y is not None and base is None and np.size(y) == 1 and np.size(x_or_y) > 1:
+            y, base = None, y
+        base = scalar(BaseValue if base is None else base, "BaseValue")
         pairs = list(line_pairs(x_or_y, y))
         if pairs and any(not np.array_equal(pairs[0][0], x, equal_nan=True) for x, _ in pairs):
             raise ValueError("Stacked areas require common x coordinates")
@@ -394,28 +612,59 @@ class PlotTypes:
             upper = base + v
             items.append(Artist("fill_between", (x, base, upper)))
             base = upper
-        self._add(items)
+        self._add(style_items(items, properties))
 
-    def surf(self, *coordinates):
-        """Draw a colored 3-D surface from Z or from X, Y, Z.
+    @staticmethod
+    def _surface_items(method, coordinates, properties, options=None):
+        """Surface elements for Z, (Z, C), (X, Y, Z) or (X, Y, Z, C) with appearance properties."""
+        from .plot_style_m41 import style_items
+
+        args, colors = list(coordinates), None
+        if args and isinstance(args[-1], str):
+            args.pop()
+        if len(args) in (2, 4):
+            colors = args.pop()
+        item = Artist(method, _surface_data(args), dict(options or {}), colormapped=method == "plot_surface")
+        if colors is not None:
+            if method == "plot_surface":
+                style_items([item], {"CData": colors})
+        properties = {k: v for k, v in properties.items() if not (k == "CData" and method != "plot_surface")}
+        return style_items([item], properties)
+
+    def surf(self, *coordinates, **properties):
+        """Draw a colored 3-D surface from Z or from X, Y, Z, with optional color data C as last argument.
+
+        Accepts EdgeColor, FaceColor, FaceAlpha, LineStyle and LineWidth.
 
         Example: surf(peaks(25))
         """
-        self._add([Artist("plot_surface", _surface_data(coordinates), colormapped=True)], spatial=True)
+        self._add(self._surface_items("plot_surface", coordinates, properties), spatial=True)
 
-    def mesh(self, *coordinates):
+    def mesh(self, *coordinates, **properties):
         """Draw a wireframe surface from Z or from X, Y, Z.
+
+        Accepts EdgeColor, LineWidth and LineStyle.
 
         Example: mesh(peaks(20))
         """
-        self._add([Artist("plot_wireframe", _surface_data(coordinates), {"linewidth": 0.65})], spatial=True)
+        self._add(self._surface_items("plot_wireframe", coordinates, properties, {"linewidth": 0.65}), spatial=True)
 
-    def _contours(self, arguments, levels, filled):
+    def _contours(self, arguments, levels, filled, properties, nargout):
+        from .plot_style_m41 import split_style, style_items
+
+        arguments, spec = split_style(arguments)
         if len(arguments) in (2, 4) and levels is None:
             *arguments, levels = arguments
+        levels = properties.pop("LevelList", levels)
+        step = properties.pop("LevelStep", None)
         opts = {}
-        if levels is not None:
-            if np.ndim(levels) == 0 or np.shape(levels) == (1, 1):
+        data = _surface_data(arguments)
+        if step is not None:
+            step = scalar(step, "LevelStep", minimum=0, strict=True)
+            low, high = np.nanmin(data[2]), np.nanmax(data[2])
+            levels = np.arange(np.ceil(low / step), np.floor(high / step) + 1) * step
+        if levels is not None and np.size(levels):
+            if np.ndim(levels) == 0 or np.shape(levels) in ((1, 1), (1,)):
                 opts["levels"] = _integer(scalar(levels, "Level count"), 1, "Level count")
             else:
                 values = vector(levels, "Contour levels")
@@ -425,44 +674,125 @@ class PlotTypes:
                         or np.any(np.diff(values) <= 0)):
                     raise ValueError("Contour levels must be finite and strictly increasing")
                 opts["levels"] = values
-        kind = "contourf" if filled else "contour"
-        self._add([Artist(kind, _surface_data(arguments), opts, True)])
+        item = Artist("contourf" if filled else "contour", data, opts, True)
+        style = line_style(spec)
+        given = {name: style[key] for key, name in (("color", "LineColor"), ("linestyle", "LineStyle")) if key in style}
+        fill = str(properties.pop("Fill", "")).casefold()
+        if fill == "on":
+            item.method = "contourf"
+        if filled and (style.get("color") or "LineColor" in properties or "EdgeColor" in properties):
+            edge = style.get("color", properties.pop("LineColor", properties.pop("EdgeColor", None)))
+            if not (isinstance(edge, str) and edge == "none"):
+                opts["_lines"] = color(edge)
+            given = {}
+        self._add(style_items([item], {**given, **properties}))
+        if nargout:
+            return _contour_matrix(*data, opts.get("levels"))
+        return None
 
-    def contour(self, *coordinates, levels=None):
+    def contour(self, *coordinates, levels=None, nargout=0, **properties):
         """Draw contour lines for Z or X, Y, Z with optional levels.
+
+        A level count or list and a LineSpec may follow the data; accepts LineColor, LineWidth and
+        ShowText='on'. With nargout=1 the contour matrix is returned.
 
         Example: contour(peaks(25), levels=[-2, 0, 2])
         """
-        self._contours(coordinates, levels, False)
+        return self._contours(coordinates, levels, False, properties, nargout)
 
-    def contourf(self, *coordinates, levels=None):
+    def contourf(self, *coordinates, levels=None, nargout=0, **properties):
         """Fill the bands between contour levels in a gridded surface.
+
+        Accepts the same arguments as contour; LineColor adds lines between the bands.
 
         Example: contourf(peaks(25), 10)
         """
-        self._contours(coordinates, levels, True)
+        return self._contours(coordinates, levels, True, properties, nargout)
 
-    def imagesc(self, *coordinates, limits=None):
+    def imagesc(self, *coordinates, limits=None, **properties):
         """Display a matrix with scaled colors and optional pixel coordinates.
 
-        Use imagesc(C), imagesc(C, limits), or imagesc(x, y, C).
+        Use imagesc(C), imagesc(C, limits), imagesc(x, y, C), or imagesc(x, y, C, limits).
 
         Example: imagesc([[0, 1], [2, 3]]); colorbar()
         """
-        if len(coordinates) == 2 and limits is None:
-            coordinates, limits = coordinates[:1], coordinates[1]
+        from .plot_style_m41 import style_items
+
+        if len(coordinates) in (2, 4) and limits is None:
+            coordinates, limits = coordinates[:-1], coordinates[-1]
+        place = properties.pop("XData", None), properties.pop("YData", None)
+        coordinates = coordinates or (properties.pop("CData", None),)
+        if len(coordinates) == 1 and None not in [p if p is None else 0 for p in place]:
+            coordinates = (*place, *coordinates)
         if len(coordinates) not in (1, 3):
             raise ValueError("Supply C or x, y, C")
-        data = numeric(coordinates[-1], "Image data").astype(float, copy=True)
+        if np.ndim(coordinates[-1]) == 3:
+            self.image(*coordinates)
+            return
+        data = np.atleast_2d(numeric(coordinates[-1], "Image data")).astype(float, copy=True)
         if data.ndim != 2 or not data.size:
             raise ValueError("Image data must be a nonempty matrix")
         rows, columns = data.shape
-        x = (0.5, columns + 0.5) if len(coordinates) == 1 else _grid_centers(coordinates[0], columns)
-        y = (0.5, rows + 0.5) if len(coordinates) == 1 else _grid_centers(coordinates[1], rows)
+        x = (0.5, columns + 0.5) if len(coordinates) == 1 else _grid_centers(_ends(coordinates[0]), columns)
+        y = (0.5, rows + 0.5) if len(coordinates) == 1 else _grid_centers(_ends(coordinates[1]), rows)
         options = {"origin": "upper", "extent": (*x, y[1], y[0]), "aspect": "auto", "interpolation": "nearest"}
         if limits is not None:
             bounds = vector(limits, "Color limits")
             if bounds.size != 2 or not np.isfinite(bounds).all() or bounds[0] >= bounds[1]:
                 raise ValueError("Color limits must be two finite increasing values")
             options.update(vmin=bounds[0], vmax=bounds[1])
-        self._add([Artist("imshow", (data,), options, True)])
+        self._add(style_items([Artist("imshow", (data,), options, True)], properties))
+
+
+def _ends(value):
+    """Pixel-center coordinates reduced to their end points, also from a coordinate grid."""
+    data = numeric(value, "Image coordinates").astype(float)
+    if data.ndim == 2 and 1 not in data.shape and data.size:
+        data = data[0] if data[0, 0] != data[0, -1] else data[:, 0]
+    flat = data.ravel()
+    return flat if flat.size <= 2 else flat[[0, -1]]
+
+
+def _paired(*coordinates):
+    """Coordinates of equal size as vectors; matrices contribute their elements in column order."""
+    arrays = [numeric(c) for c in coordinates]
+    if any(a.ndim > 1 and 1 not in a.shape for a in arrays) and len({a.shape for a in arrays}) == 1:
+        return [a.ravel(order="F") for a in arrays]
+    return arrays
+
+
+def _categories(value):
+    """(positions from 1, names) of category or text data, or (value, None) for numbers."""
+    from .container_types_m26 import CellArray
+
+    if isinstance(value, dict) and value.get("type") == "categorical":
+        codes = np.asarray(value["codes"]).ravel()
+        return codes[codes > 0].astype(float), [str(n) for n in value["categories"]]
+    if isinstance(value, CellArray):
+        from .plots import _plain_text
+
+        value = _plain_text(value)
+    if isinstance(value, (tuple, list)) and value and all(isinstance(v, str) for v in value):
+        names = list(dict.fromkeys(value))
+        return np.array([names.index(v) + 1.0 for v in value]), names
+    if isinstance(value, np.ndarray) and value.dtype.kind == "U":
+        return _categories(value.ravel(order="F").tolist())
+    return value, None
+
+
+def _contour_matrix(x, y, z, levels=None):
+    """Contour lines as a two-row matrix: a column [level; count] followed by the points of each line."""
+    from matplotlib.ticker import MaxNLocator
+
+    from contourpy import contour_generator
+
+    if levels is None or np.ndim(levels) == 0:
+        count = 7 if levels is None else int(levels)
+        low, high = float(np.nanmin(z)), float(np.nanmax(z))
+        levels = [v for v in MaxNLocator(count + 1).tick_values(low, high) if low < v < high]
+    generator = contour_generator(x, y, np.ma.masked_invalid(z))
+    columns = []
+    for level in np.atleast_1d(levels):
+        for line in generator.lines(float(level)):
+            columns += [np.array([[float(level)], [float(len(line))]]), np.asarray(line, dtype=float).T]
+    return np.concatenate(columns, axis=1) if columns else np.zeros((2, 0))

@@ -8,11 +8,12 @@ import inspect
 import os
 import reprlib
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import catalog, data_import, mscript, workspace
 from .model_api import ModelRegistry
+from .mscript_language_m41 import ScriptEnd
 from .plots import PlotStore
 from .random_m25 import RandomStream, using_random_stream
 from .studio_api import StudioRegistry
@@ -63,7 +64,7 @@ class Session:
         self.commands.update(self.studios.commands())
         self.functions = {
             **catalog.numeric_functions(), **self.plots.commands(), **self.commands,
-            **mscript.runtime_functions(self.plots),
+            **mscript.runtime_functions(self.plots, self),
         }
         self.namespace = _Namespace(self, "__main__")
         self._loaded_functions = {}
@@ -74,7 +75,10 @@ class Session:
         self._compiler = codeop.CommandCompiler()
 
     def _absolute(self, path):
-        path = Path(path).expanduser()
+        from .text_chars_m26 import char_text
+
+        text = path if isinstance(path, (str, os.PathLike)) else char_text(path)
+        path = Path(path if text is None else text).expanduser()
         if not path.is_absolute():
             path = self.cwd / path
         return path.resolve()
@@ -105,7 +109,7 @@ class Session:
         previous_file = self.namespace.get("__file__", _MISSING)
         self.namespace["__file__"] = filename
         try:
-            with self._execution():
+            with self._execution(), suppress(ScriptEnd):
                 exec(code, self.namespace)
         finally:
             if previous_file is _MISSING:
@@ -152,7 +156,7 @@ class Session:
         if code is None:
             return True
         self.reset_console()
-        with self._execution():
+        with self._execution(), suppress(ScriptEnd):
             if self._scope() is self.namespace:
                 exec(code, self.namespace)
             else:
@@ -265,8 +269,20 @@ class Session:
             os.chdir(directory)
         self.cwd = directory
 
+    @staticmethod
+    def _path_list(entry):
+        """Single directories of a list, or of a text with several paths and the system's separator."""
+        from .text_chars_m26 import char_text
+
+        if isinstance(entry, (list, tuple)):
+            return entry
+        text = entry if isinstance(entry, (str, os.PathLike)) else char_text(entry)
+        if isinstance(text, str) and os.pathsep in text and not os.path.exists(text):
+            return [part for part in text.split(os.pathsep) if part]
+        return [text]
+
     def set_paths(self, paths):
-        directories = [self._directory(directory) for directory in paths]
+        directories = [self._directory(directory) for entry in paths for directory in self._path_list(entry)]
         self.search_paths = list(dict.fromkeys(directories))
 
     def addpath(self, *paths, first=False):
@@ -275,6 +291,10 @@ class Session:
         Example: addpath('helpers', first=True)
         """
         existing = self.search_paths
+        if paths and isinstance(paths[-1], str) and paths[-1] in ("-begin", "-end") or \
+                paths and isinstance(paths[-1], (int, float)):
+            first = first or paths[-1] in ("-begin", 0)
+            paths = paths[:-1]
         self.set_paths([*paths, *existing] if first else [*existing, *paths])
 
     def rmpath(self, *paths):
@@ -282,7 +302,7 @@ class Session:
 
         Example: rmpath('helpers')
         """
-        removed = {self._absolute(path) for path in paths}
+        removed = {self._absolute(path) for entry in paths for path in self._path_list(entry)}
         self.search_paths = [directory for directory in self.search_paths if directory not in removed]
 
     def path(self, *paths):

@@ -14,8 +14,21 @@ def _mat_shape(array):
     return (1,) * max(0, 2 - len(shape)) + shape
 
 
+class _Elements(np.ndarray):
+    """Single structures of a structure array."""
+
+
 def _dense(value):
+    from .container_types_m26 import StructArray
+
+    if isinstance(value, StructArray):
+        elements = np.empty(value.size, dtype=object)
+        for k, record in enumerate(value._records.ravel(order="F")):
+            elements[k] = StructArray(value.fields, CellArray((1, 1), [record]))
+        return elements.reshape(value.shape, order="F").view(_Elements)
     array = np.asanyarray(value)
+    if isinstance(value, _Elements):
+        return value
     if array.dtype.kind not in "biufcSUMm" and not isinstance(array, CellArray):
         raise TypeError("Dense numeric, text, temporal, or cell array is required")
     return array.reshape(_mat_shape(array))
@@ -78,6 +91,8 @@ def cellstr(value, datefmt=None, locale=None):
         values = [str(item).rstrip() for item in text.flat]
     else:
         array = np.asarray(value)
+        if array.dtype.kind == "O" and array.size and all(isinstance(item, str) for item in array.flat):
+            array = array.astype(str)
         if array.dtype.kind == "M":
             from .calendar_m25 import datestr
 

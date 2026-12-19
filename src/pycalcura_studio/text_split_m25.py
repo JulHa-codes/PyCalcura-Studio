@@ -114,14 +114,26 @@ def strjoin(value, delimiter=" "):
     return _interleave(s, d.ravel(order="F").tolist())
 
 
-def join(value, delimiter=" ", dim=None):
+def join(value, delimiter=" ", dim=None, **options):
     """Join text along the given 1-based dimension or the last nonsingleton one.
 
     A delimiter array can have one element per gap and singleton dimensions
     over the other axes. Single-string delimiters are inserted literally.
 
+    Two tables are joined by their key variables instead: every row of the first table gets
+    the matching row of the second. Keys, LeftKeys, RightKeys, LeftVariables and RightVariables
+    are the options for tables.
+
     Example: join([["one", "two"], ["three", "four"]], " / ")
     """
+    from .container_types_m26 import TableArray
+
+    if isinstance(value, TableArray) and isinstance(delimiter, TableArray):
+        from .table_reshape_m27 import lookup_join
+
+        return lookup_join(value, delimiter, **options)
+    if options:
+        raise TypeError(f"join has no option {next(iter(options))}")
     if dim is None and isinstance(delimiter, (int, float, np.number)):
         dim, delimiter = delimiter, " "
     original = _text_array(value)

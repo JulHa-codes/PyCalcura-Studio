@@ -4,137 +4,76 @@ import base64
 from io import BytesIO
 from math import isfinite
 
-import numpy as np
-
-from .plot_types import DEFAULT_COLORMAP, LINE_COLORS, Artist, ensure_colormap, scalar
-
-
-def _draw(axes, item, cmap, preview):
-    if not item.visible:
-        return None, False
-    if not isinstance(item, Artist):
-        x, y = item.x, item.y
-        valid = item.finite.copy()
-        if axes.get_xscale() == "log":
-            valid &= x > 0
-        if axes.get_yscale() == "log":
-            valid &= y > 0
-        sy = y if valid.all() else np.where(valid, y, np.nan)
-        options = {"marker": "." if x.size == 1 else None, **item.style}
-        return axes.plot(x, sy, **options)[0], False
-    options = item.options.copy()
-    text = options.pop("_text", None)
-    filled = options.pop("_filled", False)
-    if item.colormapped:
-        options["cmap"] = cmap
-    if item.method in ("plot_surface", "plot_wireframe"):
-        rows, columns = item.args[-1].shape
-        options.update(rcount=min(rows, 150) if preview else rows,
-                       ccount=min(columns, 150) if preview else columns)
-    result = getattr(axes, item.method)(*item.args, **options)
-    if item.method == "stem" and not filled:
-        result.markerline.set_markerfacecolor("none")
-    if text:
-        vertical = item.method == "axvline"
-        coordinate = (item.args[0], 0.97) if vertical else (0.03, item.args[0])
-        transform = axes.get_xaxis_transform() if vertical else axes.get_yaxis_transform()
-        axes.annotate(text, coordinate, xycoords=transform, xytext=(4, -2 if vertical else 3),
-                      textcoords="offset points", va="top" if vertical else "bottom", clip_on=True)
-    if item.method == "plot" and isinstance(result, list):
-        result = result[0]
-    return result, item.colormapped
+from . import plot_decorate_m41 as decorate
+from .plot_draw_m41 import Scene, annotate, draw
+from .plot_types import scalar
 
 
-def _arrange(figure, axes, panel, preview, xlimits, ylimits=None):
-    from matplotlib.colors import ListedColormap
+def _limited(axes, name, limits, logarithmic):
+    if limits is None:
+        return
+    if logarithmic and limits[0] <= 0:
+        if limits[1] <= 0:
+            raise ValueError("Logarithmic plot limits must be positive")
+        limits = min(getattr(axes, f"get_{name}lim")()[0], limits[1] / 10), limits[1]
+    axis = getattr(axes, f"{name}axis")
+    getattr(axes, f"set_{name}lim")(*sorted(limits, reverse=axis.get_inverted()))
 
-    ensure_colormap()
-    axes.set_prop_cycle(color=LINE_COLORS)
+
+def _fill(axes, panel, scene, xlimits, ylimits):
+    """Draw the chart elements of one axes and set its limits."""
     axes.set(xscale=panel.scales[0], yscale=panel.scales[1])
-    cmap = ListedColormap(panel.cmap) if isinstance(panel.cmap, np.ndarray) else panel.cmap or DEFAULT_COLORMAP
-    handles = []
-    drawn = []
-    mappable = None
+    drawn, mappable = [], None
     for item in panel.items:
-        handle, use_colors = _draw(axes, item, cmap, preview)
-        drawn.append(handle)
-        if handle is None:
-            continue
-        if use_colors:
-            mappable = handle
-        if not isinstance(item, Artist) or item.method not in (
-            "contour", "contourf", "imshow", "plot_surface", "plot_wireframe"
-        ):
-            name = handle.get_label() if hasattr(handle, "get_label") else None
-            label = name if name and not name.startswith("_") else f"data{len(handles) + 1}"
-            handles.append((handle, label))
-    axes.set(title=panel.title, xlabel=panel.xlabel, ylabel=panel.ylabel)
+        handle, source = draw(axes, item, scene)
+        drawn.append((item, handle))
+        mappable = source if source is not None else mappable
     if panel.spatial:
         azimuth, elevation = panel.view or (-37.5, 30.)
         axes.view_init(azim=azimuth, elev=elevation)
-        axes.set_zlabel(panel.zlabel)
     if panel.tight:
         axes.margins(0)
-    if xlimits is None and 0 in panel.limits:
-        xlimits = panel.limits[0]
-    if xlimits is not None:
-        if panel.scales[0] == "log" and xlimits[0] <= 0:
-            raise ValueError("Logarithmic plot limits must be positive")
-        axes.set_xlim(*(sorted(xlimits, reverse=axes.xaxis_inverted())))
-    if ylimits is None and 1 in panel.limits:
-        ylimits = panel.limits[1]
-    if ylimits is not None:
-        if panel.scales[1] == "log" and ylimits[0] <= 0:
-            raise ValueError("Logarithmic plot limits must be positive")
-        axes.set_ylim(*(sorted(ylimits, reverse=axes.yaxis_inverted())))
+    if not panel.polar:
+        for dim, name in enumerate("xyz" if panel.spatial else "xy"):
+            getattr(axes, f"{name}axis").set_inverted(dim in panel.reversed)
+        _limited(axes, "x", xlimits if xlimits is not None else panel.limits.get(0), panel.scales[0] == "log")
+    elif 0 in panel.limits:
+        axes.set_xlim(*panel.limits[0])
+    if panel.polar:
+        if 1 in panel.limits:
+            axes.set_ylim(*panel.limits[1])
+    else:
+        _limited(axes, "y", ylimits if ylimits is not None else panel.limits.get(1), panel.scales[1] == "log")
     if panel.spatial and 2 in panel.limits:
-        axes.set_zlim(*panel.limits[2])
-    if panel.spatial:
-        if panel.aspect in ("equal", "image"):
-            axes.set_aspect("equal")
-        elif panel.aspect == "square":
-            axes.set_box_aspect((1, 1, 1))
-    elif panel.aspect in ("equal", "image"):
-        axes.set_aspect("equal", adjustable="box")
-    elif panel.aspect == "square":
-        axes.set_box_aspect(1)
+        _limited(axes, "z", panel.limits[2], False)
+    return drawn, mappable
+
+
+def _finish(figure, axes, panel, scene, drawn, mappable, right):
+    """Add labels, ticks, grid, legend and color scale after all limits are known."""
+    decorate.labels(axes, panel, scene)
+    decorate.aspect(axes, panel)
     axes.grid(bool(panel.grid))
     if panel.minor_grid and not panel.spatial:
         axes.minorticks_on()
         axes.grid(True, which="minor", alpha=0.35)
-    _ticks(axes, panel)
-    if not panel.box and not panel.spatial:
+    decorate.ticks(axes, panel)
+    decorate.rulers(axes, panel, scene)
+    if not panel.box and not panel.spatial and not panel.polar:
         axes.spines["top"].set_visible(False)
         axes.spines["right"].set_visible(False)
     if not panel.visible:
         axes.set_axis_off()
-    if panel.legend is not None and handles:
-        labels = panel.legend or tuple(label for _, label in handles)
-        axes.legend([h for h, _ in handles[:len(labels)]], labels, loc=panel.legend_location)
-    if panel.colorbar and mappable is not None:
-        figure.colorbar(mappable, ax=axes)
-    axes._pycalcura_studio_handles = drawn
-
-
-def _ticks(axes, panel):
-    from matplotlib.ticker import FixedLocator
-
-    for dim, axis in enumerate((axes.xaxis, axes.yaxis)):
-        values = panel.ticks.get(dim)
-        labels = panel.ticklabels.get(dim)
-        if values is not None:
-            axis.set_major_locator(FixedLocator(values))
-        if labels is not None:
-            positions = values if values is not None else axis.get_ticklocs()
-            count = min(len(positions), len(labels))
-            axis.set_major_locator(FixedLocator(list(positions)[:count]))
-            axis.set_ticklabels(list(labels)[:count])
-        angle = panel.tickangle.get(dim)
-        if angle is not None:
-            for label in axis.get_ticklabels():
-                label.set_rotation(angle)
-                if dim == 0 and angle % 180:
-                    label.set_horizontalalignment("right")
+        axes.title.set_visible(True)
+    if right is not None:
+        twin, twin_scene, twin_drawn = right
+        decorate.labels(twin, panel.twin, twin_scene, shared=False)
+        decorate.ticks(twin, panel.twin, dims=(1,))
+        decorate.rulers(twin, panel.twin, twin_scene, right=True)
+        drawn = [*drawn, *twin_drawn]
+    decorate.legend(axes, panel, drawn, scene)
+    if panel.colorbar:
+        decorate.color_scale(figure, axes, panel, mappable, scene)
 
 
 def render(canvas, *, size=(8, 5), dpi=150, background="white", preview=False, xlimits=None, views=None):
@@ -142,17 +81,40 @@ def render(canvas, *, size=(8, 5), dpi=150, background="white", preview=False, x
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
+    if canvas.background is not None and background == "white":
+        background = canvas.background
     figure = Figure(figsize=size, dpi=dpi, facecolor=background, layout="constrained")
     FigureCanvasAgg(figure)
-    panels = {}
+    panels, states = {}, {}
     for number, panel in sorted(canvas.panels.items()):
-        axes = figure.add_subplot(*canvas.layout, number, projection="3d" if panel.spatial else "rectilinear")
+        projection = "3d" if panel.spatial else ("polar" if panel.polar else "rectilinear")
+        axes = decorate.place(figure, canvas, number, panel, projection)
+        scene = Scene(panel, canvas.defaults, preview)
         view = (views or {}).get(number, (None, None))
         xlim = view[0] if view[0] is not None else (xlimits if number == 1 else None)
-        _arrange(figure, axes, panel, preview, xlim, view[1])
+        right = None
+        if panel.twin is not None and not panel.spatial and not panel.polar:
+            # Both sides share x, so the right side is filled before the limits of the left side are set.
+            twin = axes.twinx()
+            twin_scene = Scene(panel.twin, canvas.defaults, preview)
+            twin.set_xscale(panel.scales[0])
+            panel.twin.scales = (panel.scales[0], panel.twin.scales[1])
+            right = twin, twin_scene, _fill(twin, panel.twin, twin_scene, None, None)[0]
+        drawn, mappable = _fill(axes, panel, scene, xlim, view[1])
+        axes._pycalcura_studio_handles = [handle for _, handle in drawn]
         panels[number] = axes
-    if canvas.heading:
-        figure.suptitle(canvas.heading)
+        states[number] = scene, drawn, mappable, right
+    decorate.link(canvas, panels, views, xlimits)
+    for number, axes in panels.items():
+        scene, drawn, mappable, right = states[number]
+        _finish(figure, axes, canvas.panels[number], scene, drawn, mappable, right)
+    for text, writer in ((canvas.heading, figure.suptitle), (canvas.heading_x, figure.supxlabel),
+                         (canvas.heading_y, figure.supylabel)):
+        if text:
+            from .plot_text_m41 import markup
+
+            writer(markup(text, canvas.defaults.get("interpreter", "tex")))
+    annotate(figure, canvas.annotations, canvas.defaults)
     return figure, panels
 
 
@@ -162,7 +124,8 @@ def raster_preview(canvas, number, width, height, xmin, xmax, views=None):
     width = max(160, round(width * max_scale))
     height = max(140, round(height * max_scale))
     panel = canvas.panels.get(1)
-    zoomable = (canvas.layout == (1, 1) and panel is not None and not panel.spatial and panel.visible)
+    zoomable = (canvas.layout == (1, 1) and panel is not None and not panel.spatial and not panel.polar
+                and panel.visible)
     limits = None
     if xmin is not None or xmax is not None:
         if not zoomable:
@@ -172,7 +135,7 @@ def raster_preview(canvas, number, width, height, xmin, xmax, views=None):
             raise ValueError("Plot limits must be finite with xmin below xmax")
     for key, (xlim, ylim) in (views or {}).items():
         target = canvas.panels.get(key)
-        if target is None or target.spatial:
+        if target is None or target.spatial or target.polar:
             raise ValueError(f"Panel {key} is not a 2-D axes")
         for scale, pair in zip(target.scales, (xlim, ylim)):
             if pair is not None and scale == "log" and pair[0] <= 0:
@@ -191,8 +154,8 @@ def raster_preview(canvas, number, width, height, xmin, xmax, views=None):
         if not source.visible:
             continue
         entry = {"panel": key, "rect": [float(v) for v in axes.get_position().bounds],
-                 "spatial": source.spatial}
-        if not source.spatial:
+                 "spatial": source.spatial or source.polar}
+        if not source.spatial and not source.polar:
             lo, hi = axes.get_xlim()
             bottom, top = axes.get_ylim()
             if not all(isfinite(v) for v in (lo, hi, bottom, top)):

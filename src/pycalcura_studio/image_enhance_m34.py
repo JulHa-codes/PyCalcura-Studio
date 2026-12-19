@@ -541,6 +541,10 @@ def activecontour(A, mask, N=100, method="Chan-Vese", *, SmoothFactor=1, Contrac
 # ----------------------------------------------------------------------------- composition and conversion
 
 def _stack_images(images):
+    from .container_types_m26 import CellArray
+
+    if isinstance(images, CellArray):
+        images = list(images.ravel(order="F"))
     # Nested plain lists (as delivered over MCP) describe one array; only lists of arrays are image lists.
     if isinstance(images, (list, tuple)) and any(isinstance(a, np.ndarray) for a in images):
         arrs = [np.asarray(a) for a in images]

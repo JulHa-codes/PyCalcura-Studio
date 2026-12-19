@@ -263,15 +263,44 @@ def decorrstretch(A, *, Mode="correlation", TargetMean=None, TargetSigma=None, T
     return to_class(out, dtype)
 
 
+def _few_colors(image, count):
+    """Indices and a map with at most ``count`` colors, found by median cut when there are more."""
+    codes = np.rint(np.clip(image, 0, 1) * 255).astype(int)
+    code = (codes[..., 0] * 256 + codes[..., 1]) * 256 + codes[..., 2]
+    used, inverse, weights = np.unique(code, return_inverse=True, return_counts=True)
+    colors = np.column_stack((used >> 16, (used >> 8) & 255, used & 255)).astype(float)
+    boxes = [np.arange(len(used))]
+    while len(boxes) < count:
+        spans = [np.ptp(colors[b], axis=0).max() * (len(b) > 1) for b in boxes]
+        k = int(np.argmax(spans))
+        if not spans[k]:
+            break
+        box = boxes.pop(k)
+        axis = int(np.argmax(np.ptp(colors[box], axis=0)))
+        box = box[np.argsort(colors[box, axis], kind="stable")]
+        total = np.cumsum(weights[box])
+        cut = int(np.clip(np.searchsorted(total, total[-1] / 2) + 1, 1, len(box) - 1))
+        boxes += [box[:cut], box[cut:]]
+    label = np.empty(len(used), dtype=int)
+    colormap = np.empty((len(boxes), 3))
+    for k, box in enumerate(boxes):
+        label[box] = k
+        colormap[k] = np.average(colors[box], axis=0, weights=weights[box]) / 255
+    index = label[inverse].reshape(code.shape)
+    return index.astype(np.uint8 if len(boxes) <= 256 else np.uint16), colormap
+
+
 def rgb2ind(RGB, tol, *, nargout=1):
     """Quantize an RGB image on a uniform grid; returns zero-based indices and the colormap of used colors.
 
     tol in (0, 1] sets the cell size: each channel uses floor(1/tol)+1 equally spaced levels. Indices are
-    uint8 for up to 256 colors, else uint16. Only the minimum-variance (count) form is not provided.
+    uint8 for up to 256 colors, else uint16. A whole number above 1 limits the number of colors instead.
 
     Example: rgb2ind(cat(3, [[0, 1]], [[0, 1]], [[0, 1]]), 0.5, nargout=2)
     """
     img, _ = rgb(RGB, "RGB")
+    if np.size(tol) == 1 and np.asarray(tol).dtype.kind in "biuf" and float(np.asarray(tol).reshape(-1)[0]) >= 2:
+        return outputs(nargout, *_few_colors(img, int(np.asarray(tol).reshape(-1)[0])))
     t = scalar(tol, "tol", 0, 1, exclusive_min=True)
     levels = int(np.floor(1 / t)) + 1
     q = np.rint(np.clip(img, 0, 1) * (levels - 1)).astype(int)

@@ -164,6 +164,8 @@ def _build(spec, values, truncation=None, fit=None):
         "Std": math.sqrt(var) if var >= 0 else float("nan"), "Median": median, "IQR": iqr,
         "Support": [None if not np.isfinite(s) else s for s in sup],
     }
+    for name, value in zip(names, values):  # parameters are also fields of their own
+        obj.setdefault(name, value)
     if fit is not None:
         obj.update(fit)
     return jsonable(obj)
@@ -340,6 +342,62 @@ def _distribution_input(pd):
     spec = _lookup(pd["DistributionName"])
     values = [float(v) for v in pd["ParameterValues"]]
     return spec, values
+
+
+class _Truncated:
+    """A distribution restricted to an interval."""
+
+    def __init__(self, frozen, lower, upper, discrete):
+        self.frozen, self.lower, self.upper, self.discrete = frozen, lower, upper, discrete
+        self.below = frozen.cdf(math.ceil(lower) - 1 if discrete and np.isfinite(lower) else lower)
+        self.mass = frozen.cdf(upper) - self.below
+
+    def _inside(self, x, values):
+        return np.where((x >= self.lower) & (x <= self.upper), values / self.mass, 0.0)
+
+    def pdf(self, x):
+        return self._inside(x, self.frozen.pdf(x))
+
+    def pmf(self, x):
+        return self._inside(x, self.frozen.pmf(x))
+
+    def cdf(self, x):
+        return np.clip((self.frozen.cdf(x) - self.below) / self.mass, 0, 1)
+
+    def sf(self, x):
+        return 1 - self.cdf(x)
+
+    def ppf(self, p):
+        return self.frozen.ppf(self.below + np.asarray(p) * self.mass)
+
+    def rvs(self, size, random_state):
+        return self.ppf(random_state.random(size))
+
+    def _summary(self, position):
+        return _truncated_stats(self.frozen, {"discrete": self.discrete}, self.lower, self.upper)[position]
+
+    def mean(self):
+        return self._summary(0)
+
+    def var(self):
+        return self._summary(1)
+
+    def std(self):
+        return math.sqrt(self.var())
+
+
+def distribution_of(pd):
+    """The distribution behind an object of makedist or fitdist, and whether it is discrete."""
+    if not isinstance(pd, dict):
+        from .mscript_runtime import _struct_from
+
+        pd = _struct_from(pd)._records.ravel(order="F")[0]
+    spec, values = _distribution_input(pd)
+    frozen = _frozen(spec, values)
+    if pd.get("Truncation") is not None and np.size(pd["Truncation"]):
+        lower, upper = (_bound(v, d, "Truncation") for v, d in zip(pd["Truncation"], (-INF, INF)))
+        frozen = _Truncated(frozen, lower, upper, spec["discrete"])
+    return frozen, spec["discrete"]
 
 
 def _bound(value, default, label):

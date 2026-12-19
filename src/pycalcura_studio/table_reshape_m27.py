@@ -16,6 +16,11 @@ _MISSING = object()
 def _key(value):
     if value is None:
         return _MISSING
+    from .text_chars_m26 import char_text
+
+    text = char_text(value)
+    if isinstance(text, str):
+        return text
     array = np.asarray(value)
     if array.ndim or array.dtype.kind not in "biufUSMm":
         raise ValueError("Keys must be scalar real, string, or time values")
@@ -152,6 +157,30 @@ def _join(first, second, *, Keys, LeftKeys, RightKeys, LeftVariables, RightVaria
         times[present], times[~present] = at[ai[present]], bt[bi[~present]]
         data = _wrap_timetable(data, times, label if label not in names else "RowTimes")
     return _output([data, (ai + 1).reshape(-1, 1), (bi + 1).reshape(-1, 1)], nargout)
+
+
+def lookup_join(left, right, *, Keys=None, LeftKeys=None, RightKeys=None, LeftVariables=None, RightVariables=None):
+    """Rows of the first table with the matching row of the second, in the order of the first."""
+    ak, bk = _join_keys(left, right, False, Keys, LeftKeys, RightKeys)
+    avars = _selector(LeftVariables, left.names, left.columns)
+    bvars = _selector(RightVariables, right.names, right.columns)
+    if RightVariables is None:
+        bvars = [i for i in bvars if i not in bk]
+    rows = {}
+    for j, key in enumerate(_row_keys([right.columns[i] for i in bk], right.row_count)):
+        if rows.setdefault(key, j) != j:
+            raise ValueError("The key variables of the second table must not repeat")
+    try:
+        order = np.array([rows[key] for key in _row_keys([left.columns[i] for i in ak], left.row_count)], dtype=int)
+    except KeyError:
+        raise ValueError("The second table lacks a key of the first one") from None
+    names = [left.names[i] for i in avars]
+    others = [right.names[i] for i in bvars]
+    shared = set(names).intersection(others)
+    names = _unique_names([*(f"{n}_left" if n in shared else n for n in names),
+                           *(f"{n}_right" if n in shared else n for n in others)])
+    return TableArray(tuple(names), (*(left.columns[i] for i in avars), *(right.columns[i][order] for i in bvars)),
+                      left.row_count, left.row_names)
 
 
 def innerjoin(left, right, *, Keys=None, LeftKeys=None, RightKeys=None, LeftVariables=None, RightVariables=None,

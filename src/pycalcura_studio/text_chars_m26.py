@@ -9,7 +9,22 @@ from .text_values_m25 import _text_array
 
 
 class CharArray(np.ndarray):
-    """A Unicode array with one UTF-16 code unit per element."""
+    """A Unicode array with one UTF-16 code unit per element.
+
+    Arithmetic and comparisons with numbers use the character codes.
+    """
+
+    def __array_ufunc__(self, function, method, *inputs, **options):
+        texts = [isinstance(v, (CharArray, str)) or getattr(getattr(v, "dtype", None), "kind", "") in "U" for v in inputs]
+        if function.signature is None and method == "__call__" and (
+                not all(texts) or function not in (np.equal, np.not_equal)) and "out" not in options and not any(
+                getattr(getattr(v, "dtype", None), "kind", "") == "O" for v in inputs):
+            inputs = [_unit_matrix(v).astype(float) if isinstance(v, CharArray) else v for v in inputs]
+            return function(*(np.asarray(v) if isinstance(v, np.ndarray) else v for v in inputs), **options)
+        inputs = tuple(v.view(np.ndarray) if isinstance(v, CharArray) else v for v in inputs)
+        options = {k: tuple(v.view(np.ndarray) if isinstance(v, CharArray) else v for v in value) if k == "out" else value
+                   for k, value in options.items()}
+        return getattr(function, method)(*inputs, **options)
 
 
 def ischar(value):
@@ -117,6 +132,11 @@ def char(value="", *others):
 
     Example: char(['alpha', 'β'])
     """
+    if getattr(value, "dtype", np.dtype(float)).kind in "mM" and len(others) < 2:
+        from .text_m41 import time_texts
+
+        texts = time_texts(value, char_text(others[0]) if others else None)
+        return _as_char(texts if isinstance(texts, str) else list(texts.ravel()))
     if not others:
         return _as_char(value)
     arrays = [_as_char(item) for item in (value, *others)]

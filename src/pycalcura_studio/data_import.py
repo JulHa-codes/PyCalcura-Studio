@@ -226,10 +226,27 @@ def _raw_grid(path, options):
     if options["kind"] == "spreadsheet":
         grid, sheet = _Workbook(path).rows(options.get("sheet"))
         options["sheet"] = sheet
-        return grid
+        return _block(grid, options.get("range"), options.get("trim"))
     lines, encoding = _text_lines(path, options.get("encoding"), options.get("comment", ""))
     options["encoding"] = encoding
-    return _split(lines, options["delimiter"])
+    return _block(_split(lines, options["delimiter"]), options.get("range"))
+
+
+def _block(grid, area=None, trim=False):
+    """The cells of a range such as B2:D10; ``trim`` removes empty leading rows and columns."""
+    if area:
+        from .spreadsheet_m41 import parse_range
+
+        row0, column0, row1, column1 = parse_range(area)
+        return [row[column0 or 0:None if column1 is None else column1 + 1]
+                for row in grid[row0 or 0:None if row1 is None else row1 + 1]]
+    if trim:
+        filled = [[c for c, value in enumerate(row) if value not in (None, "")] for row in grid]
+        first = next((r for r, cells in enumerate(filled) if cells), 0)
+        left = min((cells[0] for cells in filled if cells), default=0)
+        if first or left:
+            return [row[left:] for row in grid[first:]]
+    return grid
 
 
 # --------------------------------------------------------------------------- parsing cells
@@ -473,6 +490,7 @@ def detect(filename, options=None):
         raise FileNotFoundError(f"File not found: {path}")
     given = dict(options or {})
     result = {"kind": "spreadsheet" if _is_spreadsheet(path) else "text"}
+    result.update({key: given[key] for key in ("range", "trim") if given.get(key)})
     if result["kind"] == "spreadsheet":
         result["sheets"] = sheet_names(path)
         result["sheet"] = given.get("sheet") or result["sheets"][0]
@@ -594,8 +612,10 @@ def _convert(path, options):
 
 def _resolve(filename, Delimiter, DecimalSeparator, ThousandsSeparator, CommentStyle, Encoding, Sheet,
              VariableNamesLine, DataLines, NumHeaderLines, ReadVariableNames, VariableNames, VariableTypes,
-             SelectedVariableNames, MissingRule):
-    given = {}
+             SelectedVariableNames, MissingRule, Range=None):
+    given = {"trim": True}
+    if Range is not None:
+        given["range"] = str(Range)
     if Delimiter is not None:
         aliases = {"comma": ",", "tab": "\t", "semicolon": ";", "space": " ", "bar": "|", "\\t": "\t"}
         given["delimiter"] = aliases.get(str(Delimiter).casefold(), str(Delimiter))
@@ -626,6 +646,7 @@ def _resolve(filename, Delimiter, DecimalSeparator, ThousandsSeparator, CommentS
     if MissingRule is not None:
         given["missing"] = str(MissingRule)
     options = detect(filename, given)
+    options["chosen_start"] = bool({"data_start", "header_lines", "names_line"} & given.keys())
     columns = options["columns"]
     if VariableNames is not None:
         names = [VariableNames] if isinstance(VariableNames, str) else list(VariableNames)
@@ -655,13 +676,18 @@ def _resolve(filename, Delimiter, DecimalSeparator, ThousandsSeparator, CommentS
 
 
 def _reader(function):
-    def wrapper(filename, *, Delimiter=None, DecimalSeparator=None, ThousandsSeparator=None, CommentStyle=None,
+    def wrapper(filename, options=None, *, Delimiter=None, DecimalSeparator=None, ThousandsSeparator=None, CommentStyle=None,
                 Encoding=None, Sheet=None, VariableNamesLine=None, DataLines=None, NumHeaderLines=None,
                 ReadVariableNames=None, VariableNames=None, VariableTypes=None, SelectedVariableNames=None,
-                MissingRule=None):
+                MissingRule=None, Range=None, TextType=None, FileType=None, PreserveVariableNames=None,
+                VariableNamingRule=None):
+        if options is not None:  # the options found by detectImportOptions
+            settings = _import_settings(options)
+            return wrapper(filename, **{**settings, **{key: value for key, value in (
+                ("Sheet", Sheet), ("DataLines", DataLines), ("Range", Range)) if value is not None}})
         options = _resolve(filename, Delimiter, DecimalSeparator, ThousandsSeparator, CommentStyle, Encoding,
                            Sheet, VariableNamesLine, DataLines, NumHeaderLines, ReadVariableNames, VariableNames,
-                           VariableTypes, SelectedVariableNames, MissingRule)
+                           VariableTypes, SelectedVariableNames, MissingRule, Range)
         return function(filename, options)
     wrapper.__name__ = function.__name__.lstrip("_")
     wrapper.__qualname__ = wrapper.__name__
@@ -669,13 +695,36 @@ def _reader(function):
     return wrapper
 
 
+def _import_settings(options):
+    """Keyword options from a structure made by detectImportOptions."""
+    from .container_types_m26 import CellArray, StructArray
+    from .text_chars_m26 import CharArray, char_text
+
+    if isinstance(options, StructArray):
+        options = {name: options._records.ravel(order="F")[0][name] for name in options.fields}
+    if not isinstance(options, dict):
+        raise TypeError("Import options must come from detectImportOptions")
+    settings = {}
+    for key, value in options.items():
+        if isinstance(value, CharArray):
+            value = char_text(value)
+        elif isinstance(value, CellArray):
+            value = [v if isinstance(v, str) else char_text(v) for v in value.ravel(order="F")]
+        elif key == "VariableNamesLine":
+            value = int(np.asarray(value).reshape(-1)[0])
+        if not (isinstance(value, str) and value == "" or value is None):
+            settings[key] = value
+    return settings
+
+
 def _readtable(filename, options):
     """Read a delimited text file or .xlsx worksheet into a table.
 
-    Options: Delimiter, DecimalSeparator, ThousandsSeparator, CommentStyle, Sheet,
+    Options: Delimiter, DecimalSeparator, ThousandsSeparator, CommentStyle, Sheet, Range such as 'B2:D10',
     VariableNamesLine, DataLines=[start, end], VariableNames, VariableTypes
     ('double', 'string', 'datetime', 'logical'), SelectedVariableNames and
-    MissingRule ('fill' or 'omitrow'). Undetected options are inferred.
+    MissingRule ('fill' or 'omitrow'). Undetected options are inferred. The result of
+    detectImportOptions can be given as the second argument.
 
     Example: T = readtable('measurements.csv', Delimiter=',')
     """
@@ -716,13 +765,16 @@ def _readvars(filename, options):
 def _readcell(filename, options):
     """Read a text file or .xlsx worksheet into a cell array of numbers and text.
 
-    Numeric text becomes a double value. Accepts the options of readtable.
+    Numeric text becomes a double value. All rows are read unless DataLines or NumHeaderLines
+    leaves some out. Accepts the options of readtable.
 
     Example: C = readcell('measurements.csv')
     """
     from .container_types_m26 import CellArray
 
     grid = _raw_grid(filename, options)
+    if not options.get("chosen_start", True):
+        options = {**options, "data_start": 1}
     rows = _data_rows(grid, options)
     selected = [index for index, column in enumerate(options["columns"]) if column.get("selected", True)]
     values = []

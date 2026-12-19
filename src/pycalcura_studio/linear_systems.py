@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .control_algebra_m41 import ModelAlgebra, StateText
 from .control import TransferFunction, _step_times, _vector, dcgain, tf
 from .optimization import _finite_scalar
 
@@ -21,7 +22,7 @@ def _matrix(value, label, *, column=False):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class StateSpace:
+class StateSpace(StateText, ModelAlgebra):
     """Explicit state-space matrices and sample time in seconds."""
 
     A: np.ndarray

@@ -4,7 +4,9 @@ import numpy as np
 
 
 def _numeric_array(value):
-    array = np.asarray(value)
+    from .text_chars_m26 import CharArray, _unit_matrix
+
+    array = _unit_matrix(value) if isinstance(value, CharArray) else np.asarray(value)
     if array.dtype.kind not in "buifc":
         raise TypeError("Dense numeric or logical array is required")
     return array
@@ -59,6 +61,15 @@ def double(x):
 
     Example: double([True, False])
     """
+    from .text_chars_m26 import CharArray
+
+    texts = np.asarray(x) if not isinstance(x, (dict, set, CharArray)) else None
+    if texts is not None and texts.dtype.kind in "OU" and not hasattr(x, "is_symbol") and texts.size \
+            and all(isinstance(v, str) for v in texts.ravel()):
+        from .text_split_m25 import str2double
+
+        numbers = np.array([str2double(str(v)) for v in texts.ravel()]).reshape(texts.shape)
+        return numbers[()]
     array = _numeric_array(x)
     dtype = np.complex128 if np.iscomplexobj(array) else np.float64
     return array.astype(dtype, copy=False)[()]

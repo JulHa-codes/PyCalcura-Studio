@@ -758,6 +758,51 @@ class LinearModel:
     num_observations: int
     intercept: bool
 
+    @property
+    def _labels(self):
+        count = len(self.coefficients) - self.intercept
+        return ("(Intercept)",) * self.intercept + tuple(f"x{k + 1}" for k in range(count))
+
+    @property
+    def Coefficients(self):
+        """Estimates, standard errors, t statistics and p-values as a table."""
+        from .container_types_m26 import TableArray
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            statistic = self.coefficients / self.standard_errors
+        columns = (self.coefficients, self.standard_errors, statistic, self.p_values)
+        return TableArray(("Estimate", "SE", "tStat", "pValue"), tuple(c.reshape(-1, 1) for c in columns),
+                          len(self.coefficients), self._labels)
+
+    @property
+    def Rsquared(self):
+        """Ordinary and adjusted coefficient of determination."""
+        from .container_types_m26 import _make_struct
+
+        freedom = self.num_observations - self.intercept
+        adjusted = 1 - (1 - self.r_squared) * freedom / self.df_error if self.df_error > 0 else np.nan
+        return _make_struct((1, 1), ("Ordinary", "Adjusted"), [(self.r_squared, float(adjusted))])
+
+    @property
+    def Residuals(self):
+        from .container_types_m26 import TableArray
+
+        return TableArray(("Raw",), (self.residuals.reshape(-1, 1),), len(self.residuals))
+
+    Fitted = property(lambda self: self.fitted.reshape(-1, 1))
+    RMSE = property(lambda self: self.rmse)
+    MSE = property(lambda self: self.rmse ** 2)
+    DFE = property(lambda self: float(self.df_error))
+    NumObservations = property(lambda self: float(self.num_observations))
+
+    def __str__(self):
+        table = self.Coefficients
+        lines = ["Linear regression model", "", f"{'':14}{'Estimate':>12}{'SE':>12}{'tStat':>12}{'pValue':>12}"]
+        for k, name in enumerate(self._labels):
+            lines.append(f"{name:14}" + "".join(f"{column[k, 0]:12.5g}" for column in table.columns))
+        return "\n".join([*lines, "", f"Observations: {self.num_observations}, error degrees of freedom: {self.df_error}",
+                          f"Root mean squared error: {self.rmse:.4g}, R-squared: {self.r_squared:.4g}"])
+
     def predict(self, x):
         """Return predictions for new observation rows."""
         predictors = len(self.coefficients) - self.intercept

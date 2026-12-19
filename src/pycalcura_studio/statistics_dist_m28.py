@@ -4,6 +4,7 @@ import numpy as np
 from scipy import optimize, special, stats
 
 from .catalog import _integer
+from .container_types_m26 import StructArray
 from .statistical_learning import _outputs
 
 
@@ -61,6 +62,10 @@ def _lookup(name):
 
 
 def _frozen(name, params):
+    if isinstance(name, (dict, StructArray)) and not len(params):  # an object made by makedist or fitdist
+        from .stats_dist_m34 import distribution_of
+
+        return distribution_of(name)
     canonical, (_, count, factory, discrete) = _lookup(name)
     if len(params) != count:
         raise ValueError(f"The {canonical} distribution needs {count} parameter(s)")
@@ -82,7 +87,7 @@ def _tail_arg(args):
 def pdf(name, x, *params):
     """Evaluate a named probability density or mass function.
 
-    pdf(name, x, A, B, C) with names such as 'Normal', 'Gamma', 'Weibull', 'Beta', 'Binomial', 'Poisson', 'hyge'.
+    pdf(pd, x) takes an object made by makedist or fitdist, pdf(name, x, A, B, C) names such as 'Normal', 'Gamma', 'Weibull', 'Beta', 'Binomial', 'Poisson', 'hyge' and their parameters.
 
     Example: pdf("Normal", [0, 1], 0, 1)
     """
@@ -95,7 +100,8 @@ def pdf(name, x, *params):
 def cdf(name, x, *params):
     """Evaluate a named cumulative distribution function, with an optional trailing 'upper'.
 
-    cdf(name, x, A, B, C) or cdf(name, x, A, 'upper') for the upper tail.
+    cdf(pd, x) for an object made by makedist or fitdist, cdf(name, x, A, B, C), or
+    cdf(name, x, A, 'upper') for the upper tail.
 
     Example: cdf("Gamma", [1, 2], 2, 1)
     """
@@ -127,9 +133,11 @@ def random(name, *args, seed=None):
 
     Example: random("Normal", 0, 1, 2, 3, seed=1)
     """
-    canonical, (_, count, factory, _) = _lookup(name)
-    if len(args) < count:
-        raise ValueError(f"The {canonical} distribution needs {count} parameter(s)")
+    count = 0
+    if not isinstance(name, (dict, StructArray)):
+        canonical, (_, count, _, _) = _lookup(name)
+        if len(args) < count:
+            raise ValueError(f"The {canonical} distribution needs {count} parameter(s)")
     params, sizes = args[:count], args[count:]
     dist, _ = _frozen(name, params)
     if sizes:

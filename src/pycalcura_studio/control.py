@@ -5,6 +5,9 @@ from math import copysign, inf
 
 import numpy as np
 
+from .control_algebra_m41 import ModelAlgebra, TransferText
+from .text_chars_m26 import char_text
+
 
 def _vector(value, label, *, kinds="iufc", allow_empty=False):
     values = np.asarray(value)
@@ -26,7 +29,7 @@ def _coefficients(value, label):
 
 
 @dataclass(frozen=True, slots=True)
-class TransferFunction:
+class TransferFunction(TransferText, ModelAlgebra):
     """Coefficients of a continuous-time SISO rational function, highest powers first."""
 
     numerator: tuple[float | complex, ...]
@@ -41,14 +44,31 @@ class TransferFunction:
         object.__setattr__(self, "denominator", denominator)
 
 
-def tf(numerator, denominator=None):
+def tf(numerator, denominator=None, Ts=0):
     """Create a continuous-time SISO transfer function from descending-power coefficients.
 
     Pass one scalar for a static gain. Coefficients can be real or complex.
     Models are immutable and expose the numerator and denominator as tuples.
+    tf('s') is the variable s: models and numbers combine with + - * / and
+    powers, as in 1/(s**2 + 2*s + 1). A positive sample time Ts gives a
+    discrete-time state-space model of the proper function in z.
 
     Example: sys = tf([1, 2], [1, 3, 2])
     """
+    if hasattr(type(numerator), "_model_algebra") and denominator is None:
+        return _model(numerator)
+    text = numerator if isinstance(numerator, str) else char_text(numerator)
+    if isinstance(text, str):
+        if text not in ("s", "p") or denominator is not None:
+            raise ValueError("Use tf('s') for the continuous-time variable")
+        return TransferFunction([1, 0], 1)
+    if np.size(Ts) != 1 or not np.isreal(Ts) or not np.isfinite(Ts) or float(np.real(Ts)) < 0:
+        raise ValueError("Ts must be zero or a positive sample time")
+    if denominator is not None and Ts:
+        from .linear_systems import ss
+
+        model = ss(TransferFunction(numerator, denominator))
+        return ss(model.A, model.B, model.C, model.D, float(np.real(Ts)))
     if denominator is None:
         if np.size(numerator) != 1:
             raise ValueError("Supply a denominator or a scalar static gain")
@@ -56,7 +76,22 @@ def tf(numerator, denominator=None):
     return TransferFunction(numerator, denominator)
 
 
+def _transfer(sys):
+    """The transfer function of a continuous-time state-space model with one input and output."""
+    from .system_design import tfdata
+
+    numerator, denominator = tfdata(sys, "v")
+    numerator = np.ravel(numerator)
+    size = np.max(np.abs(numerator), initial=0)
+    numerator = np.where(np.abs(numerator) <= 1e-13 * size, 0, numerator)
+    return TransferFunction(numerator, np.ravel(denominator))
+
+
 def _model(sys):
+    from .linear_systems import StateSpace
+
+    if isinstance(sys, StateSpace) and not sys.Ts and sys.D.shape == (1, 1):
+        return _transfer(sys)
     if not isinstance(sys, TransferFunction):
         raise TypeError("sys must be a continuous-time SISO model created with tf")
     return sys
@@ -159,18 +194,40 @@ def _step_times(t):
     return times
 
 
+def _discrete_step(sys, t):
+    """Step response of a discrete-time state-space model at its sample times."""
+    if t is None:
+        radius = np.max(np.abs(np.linalg.eigvals(sys.A)), initial=0)
+        count = int(np.clip(np.ceil(np.log(1e-3) / np.log(radius)), 10, 1000)) if 0 < radius < 1 else 100
+    else:
+        times = np.asarray(t, dtype=float).ravel()
+        if not times.size or times[-1] < 0:
+            raise ValueError("Supply a positive stop time")
+        count = int(round(times[-1] / sys.Ts))
+    state = np.zeros((sys.A.shape[0], sys.D.shape[1]))
+    response = np.empty((count + 1, *sys.D.shape))
+    for k in range(count + 1):
+        response[k] = sys.C @ state + sys.D
+        state = sys.A @ state + sys.B
+    times = (np.arange(count + 1) * sys.Ts).reshape(-1, 1)
+    return (response.reshape(-1, 1) if sys.D.shape == (1, 1) else response), times
+
+
 def step(sys, t=None):
     """Return the zero-state unit step response (y, t) of a proper continuous-time SISO model.
 
     Both outputs are column vectors. t can specify a positive stop time,
     a start/stop pair or an evenly spaced vector of sample times. A time
     interval uses 100 points. When omitted, SciPy selects the response interval.
-    The step is applied at the first returned time.
+    The step is applied at the first returned time. Discrete-time state-space models return
+    their values at the sample times.
 
     Example: y, t = step(tf(1, [1, 1]), linspace(0, 5, 101))
     """
     from scipy.signal import step as scipy_step
 
+    if getattr(sys, "Ts", 0):
+        return _discrete_step(sys, t)
     sys = _model(sys)
     times = _step_times(t)
     numerator = np.asarray(sys.numerator)

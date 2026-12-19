@@ -15,6 +15,13 @@ def _text_array(value):
     converted = char_text(value)
     if converted is not None:
         value = converted
+    elif isinstance(value, np.ndarray) and value.dtype.kind == "O" and value.size and not all(
+            isinstance(s, str) for s in value.flat):  # cells with character vectors
+        entries = [s if isinstance(s, str) else char_text(s) for s in value.flat]
+        if all(isinstance(s, str) for s in entries):
+            plain = np.empty(value.shape, dtype=object)
+            plain.flat = entries
+            value = plain
     a = np.asarray(value) if isinstance(value, np.ndarray) else np.asarray(value, dtype=object)
     if a.dtype.kind == "U":
         return a
@@ -80,10 +87,11 @@ def _numeric_text(number):
     raise TypeError("string accepts numeric, logical, and text values")
 
 
-def string(value=""):
+def string(value="", format=None):
     """Convert text, numbers, or logical values to strings element by element.
 
-    Native strings represent scalars and NumPy Unicode arrays represent arrays.
+    Native strings represent scalars and NumPy Unicode arrays represent arrays. Points in time take
+    a format such as 'yyyy-MM-dd HH:mm'.
 
     Example: string([[137, 0.0031], [1e-6, -9]])
     """
@@ -92,6 +100,12 @@ def string(value=""):
     converted = char_text(value)
     if converted is not None:
         return converted
+    if getattr(value, "dtype", np.dtype(float)).kind in "mM":
+        from .text_m41 import time_texts
+
+        return time_texts(value, format)
+    if format is not None:
+        raise ValueError("Only points in time and durations take a format")
     a = np.asarray(value) if isinstance(value, np.ndarray) else np.asarray(value, dtype=object)
     if a.dtype.kind == "U":
         return a.copy() if a.ndim else a.item()

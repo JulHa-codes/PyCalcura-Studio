@@ -80,6 +80,10 @@ def var(a, w=0, dim=None, missing="includenan"):
 
     Example: var([[1, 2], [3, 6]], 0, 1)
     """
+    if isinstance(a, dict) or hasattr(a, "_records"):
+        from .stats_dist_m34 import distribution_of
+
+        return float(distribution_of(a)[0].var())
     return _variance(a, w, dim, missing)
 
 
@@ -91,6 +95,10 @@ def std(a, w=0, dim=None, missing="includenan"):
 
     Example: std([1, 2, 3])
     """
+    if isinstance(a, dict) or hasattr(a, "_records"):
+        from .stats_dist_m34 import distribution_of
+
+        return float(distribution_of(a)[0].std())
     return np.sqrt(_variance(a, w, dim, missing))
 
 
@@ -102,6 +110,10 @@ def median(a, dim=None, missing="includenan"):
 
     Example: median([1, 2, 8, 10])
     """
+    if isinstance(a, dict) or hasattr(a, "_records"):
+        from .stats_dist_m34 import distribution_of
+
+        return float(distribution_of(a)[0].ppf(0.5))
     dim, omit = _missing_option(dim, missing)
     original = _numeric_array(a, "Data")
     if _all_elements(original, dim):
@@ -118,17 +130,34 @@ def median(a, dim=None, missing="includenan"):
     return _reduction_result(result, original, axis)
 
 
-def corrcoef(a, b=None, *, rows="all"):
+def corrcoef(a, b=None, *, rows="all", nargout=1):
     """Return Pearson correlation coefficients for real data.
 
     With one matrix, each column is a variable and each row an observation.
     With two equally shaped arrays, flatten both in column-major order.
-    Use rows='complete' to omit rows that contain NaNs.
+    Use rows='complete' to omit rows that contain NaNs. nargout=2 also returns the
+    p-values of the hypothesis that two variables are uncorrelated.
 
     Example: corrcoef([1, 2, 3], [3, 2, 1])
     """
     if not isinstance(rows, str) or rows not in ("all", "complete"):
         raise ValueError("Rows must be 'all' or 'complete'")
+    if nargout == 2:
+        from scipy.special import stdtr
+
+        result = corrcoef(a, b, rows=rows)
+        data = np.asarray(a, dtype=float)
+        if b is not None:
+            data = np.column_stack((data.ravel(order="F"), np.asarray(b, dtype=float).ravel(order="F")))
+        data = data.reshape(-1, 1) if data.ndim < 2 or 1 in data.shape else data
+        freedom = int(np.sum(~np.isnan(data).any(axis=1)) if rows == "complete" else len(data)) - 2
+        with np.errstate(divide="ignore", invalid="ignore"):
+            statistic = np.abs(result) * np.sqrt(freedom / np.maximum(1 - np.square(result), 0))
+            p = 2 * stdtr(freedom, -statistic) if freedom > 0 else np.full(np.shape(result), np.nan)
+        p = np.where(np.eye(*np.shape(result), dtype=bool), 1.0, p) if np.ndim(result) == 2 else 1.0
+        return result, p
+    if nargout != 1:
+        raise ValueError("Choose one or two outputs")
     data = _numeric_array(a, "A")
     if b is not None:
         other = _numeric_array(b, "B")

@@ -169,14 +169,20 @@ def _sigma_points(x, p, alpha, beta, kappa):
     return pts, wm, wc
 
 
-def predict(filter, *args):
-    """Advance a filter by one time step using its state-transition model.
+def predict(filter, *args, nargout=None):
+    """Evaluate a fitted model for new rows, or advance a state filter by one time step.
+
+    A classifier or regression model returns its predictions, with scores as second output if nargout is 2.
 
     Extra arguments are forwarded to the StateTransitionFcn after the state. Returns the predicted state
     (column), its covariance and an updated copy of the filter; the input dictionary is not modified.
 
     Example: x, P, ekf = predict(extendedKalmanFilter(lambda x: [0.9*x[0]], lambda x: [x[0]], [1.0]))
     """
+    if callable(getattr(filter, "predict", None)):
+        if nargout is not None and nargout > 1:
+            return filter.predict(*args, nargout=nargout)
+        return filter.predict(*args)
     flt = _check_filter(filter)
     new = dict(flt)
     if flt["Type"] == "particleFilter":

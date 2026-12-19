@@ -195,7 +195,7 @@ def sosfilt(sos, x, dim=None):
     return result[()] if original.ndim == 0 else result
 
 
-def filtfilt(b, a, x):
+def filtfilt(b, a, x=None):
     """Apply transfer-function coefficients b and a forward and backward with zero phase.
 
     Filters along the first dimension, or along the length of a row
@@ -206,6 +206,10 @@ def filtfilt(b, a, x):
     """
     from scipy.signal import filtfilt as scipy_filtfilt
 
+    if x is None:
+        if not getattr(b, "_digital_filter", False):
+            raise TypeError("Supply b, a and the signal, or a filter object and the signal")
+        return b.apply(a, both=True)
     b = _vector(b, "Numerator").ravel()
     a = _vector(a, "Denominator").ravel()
     original, working, axis = _working_array(_numeric(x, "Signal"), None)

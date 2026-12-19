@@ -53,20 +53,48 @@ def array(values, dtype=None):
     return np.array(values, dtype=dtype)
 
 
-def zeros(n, *dimensions):
-    """Create a floating-point array of zeros. A single size creates a square matrix.
+def _filled(value, sizes, typename, like):
+    """An array of one value; the class comes from a type name after the sizes or a prototype."""
+    sizes = list(sizes)
+    if len(sizes) > 1 and isinstance(sizes[-2], str) and sizes[-2] == "like":
+        like = sizes.pop()
+        sizes.pop()
+    elif sizes and isinstance(sizes[-1], str):
+        typename = sizes.pop()
+    if typename is not None and like is not None:
+        raise TypeError("Choose a type name or a prototype")
+    if typename is not None and typename not in _FILL_TYPES:
+        raise ValueError(f"Unsupported array type {typename!r}")
+    dtype = np.asarray(like).dtype if like is not None else np.dtype(_FILL_TYPES[typename or "double"])
+    shape = _shape(sizes[0], tuple(sizes[1:]), square=True) if sizes else ()
+    result = np.full(shape, value, dtype=dtype)
+    return result if shape else result[()]
+
+
+_FILL_TYPES = {"double": "f8", "single": "f4", "logical": "?",
+               **{name: name for name in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64")}}
+
+
+def zeros(*sizes, typename=None, like=None):
+    """Create an array of zeros. A single size creates a square matrix.
+
+    Values are double unless a type name such as 'int32' or 'single' follows the sizes, or like
+    gives an array with the wanted type. Without sizes the result is a scalar.
 
     Example: zeros(2, 3)
     """
-    return np.zeros(_shape(n, dimensions, square=True))
+    return _filled(0, sizes, typename, like)
 
 
-def ones(n, *dimensions):
-    """Create a floating-point array of ones. A single size creates a square matrix.
+def ones(*sizes, typename=None, like=None):
+    """Create an array of ones. A single size creates a square matrix.
+
+    Values are double unless a type name such as 'int32' or 'single' follows the sizes, or like
+    gives an array with the wanted type. Without sizes the result is a scalar.
 
     Example: ones((2, 3, 4))
     """
-    return np.ones(_shape(n, dimensions, square=True))
+    return _filled(1, sizes, typename, like)
 
 
 def eye(n, m=None):
@@ -190,6 +218,10 @@ def mean(a, dim=None, missing="includenan"):
 
     Example: mean(array([[1, 2], [3, 4]]), 2)
     """
+    if isinstance(a, dict) or hasattr(a, "_records"):
+        from .stats_dist_m34 import distribution_of
+
+        return float(distribution_of(a)[0].mean())
     return _nan_reduce(np.mean, np.nanmean, a, dim, missing)
 
 
@@ -320,6 +352,8 @@ def _numeric_groups():
     from .finance_m39 import numeric_finance_m39_groups
     from .symbolic_m33 import numeric_m33_groups
     from .file_io_m33 import numeric_file_io_m33_groups
+    from .toolbox_m40 import numeric_m40_groups
+    from .toolbox_m41 import numeric_m41_groups
     from .toolbox_workflows import numeric_workflow_groups
     from .plot_data import logspace, meshgrid, ndgrid, peaks
 
@@ -369,7 +403,7 @@ def _numeric_groups():
                            numeric_m24_groups(), numeric_m25_groups(), numeric_m26_groups(),
                            numeric_m27_groups(), numeric_m28_groups(),
                            numeric_m32_groups(), numeric_m33_groups(), numeric_file_io_m33_groups(),
-                           numeric_m34_groups(), numeric_finance_m39_groups()):
+                           numeric_m34_groups(), numeric_finance_m39_groups(), numeric_m40_groups(), numeric_m41_groups()):
         for category, functions in toolbox_groups.items():
             groups[category] = (*groups.get(category, ()), *functions)
     return groups

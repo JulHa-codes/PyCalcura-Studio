@@ -7,12 +7,15 @@ cells are ``CellArray`` and structures are ``StructArray``. Indexing is one-base
 
 import copy as _copy_module
 import inspect
+from itertools import product
 import time
 from math import floor, prod
 
 import numpy as np
 
 from .container_types_m26 import CellArray, StructArray, TableArray
+from .mscript_graphics_m41 import plain
+from .plot_handles_m41 import Handle, HandleGroup, is_handle
 from .text_chars_m26 import CharArray, char, char_text
 
 
@@ -81,7 +84,75 @@ def _numeric(value):
 
 # ---------------------------------------------------------------- arithmetic
 
+def symbolic_pair(left, right):
+    """Both operands as symbolic expressions when one of them is symbolic, else None."""
+    import sys
+
+    if "sympy" not in sys.modules:
+        return None
+    from .symbolic_m33 import _expr, _is_symbolic
+
+    if not (_is_symbolic(left) or _is_symbolic(right)):
+        return None
+    return _expr(left), _expr(right)
+
+
+def _operate(operator, left, right):
+    """Arithmetic of symbolic expressions and system models with Python operators, or NotImplemented."""
+    if hasattr(type(left), "_model_algebra") or hasattr(type(right), "_model_algebra"):
+        values = [v if hasattr(type(v), "_model_algebra") or np.size(v) != 1 else np.asarray(v).reshape(-1)[0].item()
+                  for v in (left, right)]
+        return operator(*values)
+    pair = symbolic_pair(left, right)
+    return NotImplemented if pair is None else operator(*pair)
+
+
+def symbolic_arithmetic(name, left, right):
+    """``+ - .* ./`` in scripts that use symbolic variables: whole numbers stay exact."""
+    import operator
+
+    function = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}[name]
+    result = _operate(function, left, right)
+    if result is not NotImplemented:
+        return result
+    return rdivide(left, right) if name == "/" else function(left, right)
+
+
+def _strings(value):
+    """Strings as an object array, or None for other values."""
+    if isinstance(value, str):
+        return np.array(value, dtype=object)
+    if isinstance(value, np.ndarray) and not isinstance(value, (CharArray, CellArray)) and value.dtype.kind in "OU" \
+            and all(isinstance(v, str) for v in value.ravel()):
+        return value.astype(object)
+    return None
+
+
+def plus(left, right):
+    """``left + right``, which joins strings with texts and with numbers written as text."""
+    from .text_values_m25 import string
+
+    a, b = _strings(left), _strings(right)
+    if a is None and b is None:
+        return symbolic_arithmetic("+", left, right)
+    parts = []
+    for value, texts in ((left, a), (right, b)):
+        if texts is None:
+            if isinstance(value, CellArray):
+                value = np.array([_text(v) if _text(v) is not None else string(v) for v in value.ravel()],
+                                 dtype=object).reshape(value.shape)
+            else:
+                value = _text(value) if _text(value) is not None else string(_scalar_result(_matrix(value)))
+            texts = np.asarray(value, dtype=object)
+        parts.append(texts)
+    result = np.asarray(parts[0] + parts[1], dtype=object)
+    return result.reshape(-1)[0] if result.size == 1 else result
+
+
 def mtimes(left, right):
+    result = _operate(lambda a, b: a * b, left, right)
+    if result is not NotImplemented:
+        return result
     a, b = _numeric(left), _numeric(right)
     if a.size == 1 or b.size == 1:
         return _scalar_result(np.multiply(a, b)) if a.ndim == b.ndim == 2 else left * right
@@ -94,6 +165,9 @@ def mtimes(left, right):
 
 
 def rdivide(left, right):
+    result = _operate(lambda a, b: a / b, left, right)
+    if result is not NotImplemented:
+        return result
     with np.errstate(divide="ignore", invalid="ignore"):
         if isinstance(left, CharArray) or isinstance(right, CharArray):
             left, right = _numeric(left), _numeric(right)
@@ -106,6 +180,9 @@ def ldivide(left, right):
 
 
 def mldivide(left, right):
+    result = _operate(lambda a, b: a ** -1 * b, left, right)
+    if result is not NotImplemented:
+        return result
     a, b = _numeric(left), _numeric(right)
     if a.size == 1:
         return rdivide(right, a.reshape(-1)[0])
@@ -122,6 +199,9 @@ def mldivide(left, right):
 
 
 def mrdivide(left, right):
+    result = _operate(lambda a, b: a / b if not hasattr(b, "inv") else a * b.inv(), left, right)
+    if result is not NotImplemented:
+        return result
     b = _numeric(right)
     if b.size == 1:
         return rdivide(left, b.reshape(-1)[0])
@@ -130,6 +210,9 @@ def mrdivide(left, right):
 
 
 def power(base, exponent):
+    result = _operate(lambda a, b: a ** b, base, exponent)
+    if result is not NotImplemented:
+        return result
     if isinstance(base, CharArray) or isinstance(exponent, CharArray):
         base, exponent = _numeric(base), _numeric(exponent)
     base_array, exponent_array = np.asarray(base), np.asarray(exponent)
@@ -153,6 +236,9 @@ def power(base, exponent):
 
 
 def mpower(base, exponent):
+    result = _operate(lambda a, b: a ** b, base, exponent)
+    if result is not NotImplemented:
+        return result
     a, e = _numeric(base), _numeric(exponent)
     if a.size == 1 and e.size == 1:
         return power(a.reshape(-1)[0], e.reshape(-1)[0])
@@ -174,8 +260,10 @@ def mpower(base, exponent):
 def transpose(value, conjugate=True):
     if isinstance(value, StructArray):
         return StructArray(value.fields, transpose(value._records, False))
-    if isinstance(value, str):
+    if isinstance(value, str) or is_handle(value):
         return value
+    if symbolic_pair(value, 0) is not None:
+        return value.T if hasattr(value, "T") else value
     array = _matrix(value)
     if array.ndim > 2:
         raise ValueError("Transpose needs a two-dimensional array")
@@ -231,6 +319,8 @@ def true(value):
 
 def range_(start, step, stop):
     """``start:step:stop`` as a row, with the tolerance used for floating-point steps."""
+    if any(getattr(v, "dtype", np.dtype(float)).kind in "mM" for v in (start, stop)):
+        return _time_range(start, step, stop)
     a, s, b = (_numeric(v) for v in (start, step, stop))
     if a.size == 0 or s.size == 0 or b.size == 0:
         return np.zeros((1, 0))
@@ -242,6 +332,38 @@ def range_(start, step, stop):
     if count and (s > 0 and values[-1] > b or s < 0 and values[-1] < b):
         values[-1] = b
     return values.reshape(1, -1)
+
+
+def _time_range(start, step, stop):
+    """Points in time or durations in equal steps; a plain number counts days."""
+    from .calendar_duration_m27 import CalendarDuration
+
+    start, stop = (np.asarray(v).reshape(-1)[0] for v in (start, stop))
+    if isinstance(step, CalendarDuration):
+        months, days, time = (np.asarray(step[name]).reshape(-1)[0] for name in ("months", "days", "time"))
+        if months:
+            sign, values, k = 1 if months > 0 else -1, [], 0
+            while True:
+                value = np.asarray(_repeated(start, step, k)).reshape(-1)[0]
+                if (value - stop) * sign > np.timedelta64(0, "us"):
+                    return np.array([values], dtype=start.dtype).reshape(1, -1)
+                values.append(value)
+                k += 1
+        step = np.timedelta64(int(days) * 86_400_000_000, "us") + time
+    step = np.asarray(step).reshape(-1)[0]
+    if not isinstance(step, np.timedelta64):
+        step = np.timedelta64(int(round(float(step) * 86_400_000_000)), "us")
+    zero = np.timedelta64(0, "us")
+    count = 0 if step == zero or (stop - start) / step < 0 else int((stop - start) // step) + 1
+    return (start + np.arange(count) * step).reshape(1, -1)
+
+
+def _repeated(start, step, count):
+    """``start`` plus ``count`` calendar steps, counted from the start so that month ends are kept."""
+    from .calendar_duration_m27 import calendarDuration
+
+    parts = [int(np.asarray(step[name]).reshape(-1)[0]) * count for name in ("months", "days")]
+    return start + calendarDuration(0, parts[0], parts[1])
 
 
 def for_range(start, step, stop):
@@ -273,10 +395,28 @@ def array(rows):
 
 
 def _concat(values, axis):
-    values = [v for v in values if not (_is_empty_matrix(v) and not isinstance(v, CharArray))
-              or (isinstance(v, CharArray) and v.size)]
+    given = values
+    values = [v for v in values if not (_is_empty_matrix(v) or isinstance(v, HandleGroup) and not len(v))]
     if not values:
-        return _empty()
+        return char("") if any(isinstance(v, CharArray) for v in given) else _empty()
+    if any(is_handle(v) for v in values):
+        return HandleGroup([item for v in values for item in (v if isinstance(v, HandleGroup) else (v,))])
+    if any(hasattr(v, "free_symbols") for v in values):
+        import sympy
+
+        from .symbolic_m33 import _expr
+
+        if any(isinstance(v, sympy.core.relational.Relational) or hasattr(v, "dtype") and v.dtype == object
+               for v in values):  # equations are collected, not calculated with
+            items = []
+            for value in values:
+                item = np.empty((1, 1), dtype=object)
+                item[0, 0] = value
+                items.append(value if isinstance(value, np.ndarray) and value.ndim == 2 else item)
+            return np.concatenate(items, axis=axis)
+        parts = [_expr(v) for v in values]
+        parts = [p if isinstance(p, sympy.MatrixBase) else sympy.Matrix([[p]]) for p in parts]
+        return (sympy.Matrix.hstack if axis == 1 else sympy.Matrix.vstack)(*parts)
     if all(isinstance(v, Map) for v in values):
         merged = Map()
         for part in values:
@@ -341,10 +481,10 @@ def matrix(*rows):
 
 
 def cell(*rows):
-    """A cell literal: each element becomes one cell, nested cells are joined."""
+    """A cell literal: each element becomes one cell, also a nested cell array."""
     built = []
     for row in rows:
-        parts = [v if isinstance(v, CellArray) else CellArray((1, 1), [v]) for v in row]
+        parts = [CellArray((1, 1), [v]) for v in row]
         built.append(_concat(parts, 1) if parts else CellArray((0, 0), []))
     if not built:
         return CellArray((0, 0), [])
@@ -437,10 +577,14 @@ def _struct_from(value):
 
 def index(value, *subs):
     """``value(subs)``: select elements, or call a function handle."""
-    if callable(value) and not isinstance(value, (np.ndarray, StructArray)):
+    if callable(value) and not isinstance(value, (np.ndarray, StructArray)) and not is_handle(value):
         return value(*subs)
     if not subs:
         return value
+    if isinstance(value, Handle):
+        value = HandleGroup([value])
+    if hasattr(value, "free_symbols"):
+        return _symbolic_index(value, subs)
     if isinstance(value, (StructArray, dict)):
         struct = _struct_from(value)
         return StructArray(struct.fields, CellArray._from(_select(struct._records, subs)))
@@ -452,10 +596,13 @@ def index(value, *subs):
         return CellArray._from(_select(value, subs))
     if isinstance(value, TableArray):
         return _table_subset(value, subs)
-    if isinstance(value, _Graphics):
-        positions, _ = _positions(subs[-1], len(value.items))
-        return _Graphics(value.plots, value.kind, value.figure, value.axes,
-                         [value.items[int(p)] for p in positions], value.setter)
+    if isinstance(value, HandleGroup):
+        positions, _ = _positions(subs[-1] if len(subs) == 1 or np.size(subs[0]) == 1 and subs[0] is not COLON
+                                  else subs[0], len(value))
+        if positions.size and positions.max() >= len(value):
+            raise IndexError(f"Index {int(positions.max()) + 1} exceeds the {len(value)} graphics handles")
+        chosen = [value[int(p)] for p in positions]
+        return chosen[0] if len(chosen) == 1 else HandleGroup(chosen)
     if hasattr(value, "__getitem__") and not isinstance(value, (np.ndarray, tuple, list)):
         keys = tuple(_text(s) if _text(s) is not None else s for s in subs)
         return value[keys[0] if len(keys) == 1 else keys]
@@ -464,6 +611,22 @@ def index(value, *subs):
     if isinstance(array, CharArray):
         return result.view(CharArray)
     return _scalar_result(result)
+
+
+def _symbolic_index(value, subs):
+    """An element of a symbolic matrix, or the value of a symbolic function at the given points."""
+    from .symbolic_m33 import _expr, symvar
+
+    if hasattr(value, "shape"):
+        rows, columns = value.shape
+        numbers = [int(np.asarray(s).reshape(-1)[0]) - 1 if s is not COLON else None for s in subs]
+        if len(numbers) == 2:
+            row, column = (slice(None) if n is None else n for n in numbers)
+            return value[row, column]
+        return value[numbers[0] % rows, numbers[0] // rows]
+    variables = value.args if getattr(value, "is_Function", False) and not hasattr(value, "nargs_") \
+        and type(value).__name__ == str(value.func) and all(a.is_Symbol for a in value.args) else symvar(value)
+    return value.subs(dict(zip(variables, (_expr(s) for s in subs))))
 
 
 def _cellarray_from(array):
@@ -478,6 +641,10 @@ def braces(value, *subs):
     """``value{subs}`` as a list of values (a comma-separated list)."""
     if isinstance(value, TableArray):
         return [_table_contents(value, subs)]
+    if isinstance(value, str) or isinstance(value, np.ndarray) and not isinstance(value, (CellArray, CharArray)) \
+            and value.dtype.kind in "OU":  # the characters of strings
+        selected = np.array([[value]], dtype=object) if isinstance(value, str) else _matrix(value)
+        return [char(str(item)) for item in np.asarray(_select(selected, subs) if subs else selected).ravel(order="F")]
     if not isinstance(value, CellArray):
         raise TypeError("Brace indexing needs a cell array")
     selected = _select(value, subs) if subs else value
@@ -500,8 +667,14 @@ def end(value, position, count):
         return 0
     if isinstance(value, StructArray):
         shape = value.shape
-    elif isinstance(value, dict) or isinstance(value, str) or callable(value):
+    elif isinstance(value, HandleGroup):
+        shape = (1, len(value))
+    elif isinstance(value, (dict, str, Handle)) or callable(value):
         shape = (1, 1)
+    elif isinstance(value, TableArray):
+        shape = (value.row_count, len(value.names))
+    elif isinstance(value, Map):
+        shape = (len(value), 1)
     else:
         shape = _matrix(value).shape
     if count == 1:
@@ -515,8 +688,36 @@ def _exception_field(error, name):
     if name == "identifier":
         return char(getattr(error, "identifier", ""))
     if name == "stack":
-        return StructArray(("file", "name", "line"), CellArray((0, 1), []))
+        return _stack(error)
+    if name in ("cause", "Correction"):
+        return CellArray((0, 1), [])
     raise AttributeError(f"Unknown error field {name!r}")
+
+
+def _stack(error):
+    """The script positions an error passed through, innermost first."""
+    import os
+
+    package = os.path.dirname(os.path.abspath(__file__))
+    records = []
+    trace = error.__traceback__
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        if not os.path.abspath(code.co_filename).startswith(package):
+            name = code.co_name if code.co_name != "<module>" else \
+                os.path.splitext(os.path.basename(code.co_filename))[0]
+            records.insert(0, {"file": char(code.co_filename), "name": char(name), "line": float(trace.tb_lineno)})
+        trace = trace.tb_next
+    return StructArray(("file", "name", "line"), CellArray((len(records), 1), records))
+
+
+def _report(error):
+    """The text of an error with the place where it was raised."""
+    stack = _stack(error)._records.ravel(order="F")
+    message = _text(_exception_field(error, "message"))
+    if not len(stack):
+        return char(message)
+    return char(f"Error using {_text(stack[0]['name'])} (line {int(stack[0]['line'])})\n{message}")
 
 
 def _field_name(name):
@@ -543,13 +744,46 @@ def field(value, name):
         return _exception_field(value, name)
     if isinstance(value, TableArray):
         return _table_field(value, name)
+    if is_handle(value):
+        return plain(value.get(name))
     if getattr(value, "_mscript_handle", False):
         attribute = getattr(value, name)
         return attribute() if callable(attribute) else attribute
+    if isinstance(value, (np.ndarray, np.generic)) and value.dtype.kind in "mM":
+        return _time_field(value, name)
     try:
         return value[name]
     except (TypeError, KeyError, IndexError):
         return getattr(value, name)
+
+
+def _time_field(value, name):
+    """Parts of points in time, such as ``t.Year``."""
+    if name == "Format":
+        return char("default")
+    from .catalog import numeric_functions
+
+    parts = {"Year": "year", "Month": "month", "Day": "day", "Hour": "hour", "Minute": "minute", "Second": "second"}
+    if value.dtype.kind != "M" or name not in parts:
+        raise KeyError(f"Reference to a nonexistent field {name!r}")
+    return numeric_functions()[parts[name]](value)
+
+
+def method(value, name, *arguments, nargout=1):
+    """``value.name(arguments)``: a method of an object, or an index into a field."""
+    name = _field_name(name)
+    if isinstance(value, BaseException):
+        if name in ("throw", "rethrow", "throwAsCaller"):
+            raise value
+        if name == "getReport":
+            return _report(value)
+    elif is_handle(value):
+        pass
+    elif not isinstance(value, (StructArray, dict, np.ndarray, TableArray)):
+        attribute = getattr(value, name, None)
+        if callable(attribute):
+            return call(attribute, *arguments, nargout=nargout)
+    return call(field(value, name), *arguments, nargout=nargout)
 
 
 def fields(value, name):
@@ -674,6 +908,14 @@ def _store(array, subs, value, brace=False):
             values = list(value.ravel(order="F"))
         else:
             values = [value]
+    elif array.dtype.kind in "OU" and not isinstance(array, CharArray) or isinstance(value, str) and not array.size:
+        texts = value.ravel(order="F") if isinstance(value, np.ndarray) and not isinstance(value, CharArray) else [value]
+        values = np.empty(len(texts), dtype=object)
+        values[:] = [_text(v) if _text(v) is not None else v if isinstance(v, str) else str(v) for v in texts]
+        array = array.astype(object) if array.dtype.kind != "O" else array
+        for position in np.ndindex(*array.shape):
+            if not isinstance(array[position], str):  # new elements between the old ones
+                array[position] = ""
     else:
         source = value
         if isinstance(source, CharArray) and array.dtype.kind != "U":
@@ -684,7 +926,7 @@ def _store(array, subs, value, brace=False):
         values = values.ravel(order="F")
     if len(values) not in (1, count):
         raise ValueError(f"Assignment of {len(values)} elements into {count} positions")
-    if not isinstance(array, CellArray):
+    if not isinstance(array, CellArray) and array.dtype.kind != "O":
         dtype = _result_dtype(array, values)
         if dtype != array.dtype:
             array = array.astype(dtype)
@@ -729,6 +971,17 @@ def _owned(value):
 
 
 def _paren_assign(target, subs, value):
+    if isinstance(target, HandleGroup) or is_handle(value) and not isinstance(target, (CellArray, StructArray, Map)):
+        if isinstance(target, Handle):
+            target = HandleGroup([target])
+        elif not isinstance(target, HandleGroup):
+            size_before = 0 if target is None else np.size(target)
+            target = HandleGroup()
+            target.items.extend([None] * size_before)
+        target.put(int(np.asarray(subs[-1] if np.size(subs[0]) == 1 else subs[0]).reshape(-1)[0]) - 1, value)
+        return target
+    if hasattr(value, "free_symbols") and hasattr(target, "free_symbols") and not hasattr(target, "shape"):
+        return value  # f(t) = expression defines a symbolic function
     if isinstance(target, Map):
         if len(subs) != 1:
             raise IndexError("A map takes one key")
@@ -766,9 +1019,14 @@ def _paren_assign(target, subs, value):
 
 def delete(target, *subs):
     """``target(subs) = []``."""
+    if isinstance(target, HandleGroup):
+        removed = {int(p) for p in _positions(subs[-1], len(target))[0]}
+        return HandleGroup([h for k, h in enumerate(target) if k not in removed])
     if isinstance(target, (StructArray, dict)):
         struct = _struct_from(target)
         return StructArray(struct.fields, delete(struct._records, *subs))
+    if isinstance(target, TableArray):
+        return _table_delete(target, subs)
     array = _matrix(target)
     if len(subs) == 1:
         flat = array.reshape(-1, order="F")
@@ -804,6 +1062,8 @@ def delete(target, *subs):
 
 
 def _set_field(target, name, value):
+    if isinstance(target, (np.ndarray, np.generic)) and target.dtype.kind in "mM" and name in ("Format", "TimeZone"):
+        return target  # times are always displayed in one format
     if isinstance(target, TableArray):
         return _table_set_field(target, name, value)
     if getattr(target, "_mscript_handle", False):
@@ -887,31 +1147,46 @@ def outputs(result, count):
     return tuple(result[:count]) if count > 1 else result[0]
 
 
-_ACCEPTS_NARGOUT = {}
-
-
 def _accepts_nargout(function):
-    key = id(function)
-    if key not in _ACCEPTS_NARGOUT:
-        try:
-            parameters = inspect.signature(function).parameters
-            _ACCEPTS_NARGOUT[key] = "nargout" in parameters
-        except (TypeError, ValueError):
-            _ACCEPTS_NARGOUT[key] = False
-    return _ACCEPTS_NARGOUT[key]
+    code = getattr(function, "__code__", None)
+    if code is not None and not hasattr(function, "__wrapped__"):
+        return "nargout" in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+    try:
+        return "nargout" in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def call(function, *arguments, nargout=1):
     """Call a function value with a number of requested outputs."""
-    if not callable(function):
+    if not callable(function) or isinstance(function, (np.ndarray, StructArray)) or is_handle(function):
         return index(function, *arguments)
     if nargout != 1 and _accepts_nargout(function):
         result = function(*arguments, nargout=nargout)
     else:
         result = function(*arguments)
     if nargout >= 2:
-        return outputs(result, nargout)
+        return outputs(result, int(nargout))
     return result
+
+
+def _count_check(count, low, high, few, many):
+    low_value = float(np.asarray(low).reshape(-1)[0])
+    high_value = float(np.asarray(high).reshape(-1)[0])
+    if count < low_value:
+        raise MScriptError(few, "narginchk:notEnoughInputs" if "input" in few else "nargoutchk:notEnoughOutputs")
+    if count > high_value:
+        raise MScriptError(many, "narginchk:tooManyInputs" if "input" in many else "nargoutchk:tooManyOutputs")
+
+
+def narginchk(count, low, high):
+    """``narginchk(minArgs, maxArgs)``: raise an error when a function received too few or too many inputs."""
+    _count_check(float(count), low, high, "Not enough input arguments.", "Too many input arguments.")
+
+
+def nargoutchk(count, low, high):
+    """``nargoutchk(minArgs, maxArgs)``: raise an error when a function was asked for too few or too many outputs."""
+    _count_check(float(count), low, high, "Not enough output arguments.", "Too many output arguments.")
 
 
 def nargin(*parameters):
@@ -985,6 +1260,19 @@ def _format_number(value):
     return f"{value:.4e}"
 
 
+def _time_text(value):
+    """A point in time or a duration without a fraction that is zero."""
+    if np.isnat(value):
+        return "NaT" if value.dtype.kind == "M" else "NaN"
+    if value.dtype.kind == "M":
+        text = str(value.astype("datetime64[us]")).replace("T", " ")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+    ticks = int(value.astype("timedelta64[us]").astype(np.int64))
+    seconds, fraction = divmod(abs(ticks), 1_000_000)
+    text = f"{'-' if ticks < 0 else ''}{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+    return text + (f".{fraction:06d}".rstrip("0") if fraction else "")
+
+
 def _format(value):
     text = _text(value)
     if text is not None and not isinstance(value, str):
@@ -1011,14 +1299,36 @@ def _format(value):
         return _format_table(value), True
     if getattr(value, "_mscript_handle", False):
         return repr(value), False
+    if getattr(value, "unscaled_covariance", COLON) is not COLON or getattr(type(value), "_model_algebra", False):
+        return str(value), True
     if callable(value):
         return f"@{getattr(value, '__name__', 'function')}", False
-    if isinstance(value, (int, float, complex, bool, np.number, np.bool_)):
+    if isinstance(value, (int, float, complex, bool, np.number, np.bool_)) and not isinstance(value, np.timedelta64):
         return _format_number(value), False
+    if hasattr(value, "tocoo") and hasattr(value, "nnz"):
+        entries = value.tocoo()
+        order = np.lexsort((entries.row, entries.col))
+        labels = [f"({entries.row[k] + 1},{entries.col[k] + 1})" for k in order]
+        width = max(map(len, labels), default=0)
+        lines = [f"   {label:<{width}}   {_format_number(entries.data[k])}" for label, k in zip(labels, order)]
+        return "\n".join(lines) or f"   All zero sparse: {value.shape[0]}x{value.shape[1]}", True
+    if type(value).__module__.startswith("sympy") and not hasattr(value, "shape"):
+        return str(value).replace("**", "^"), False
     try:
         array = _matrix(value)
     except Exception:
         return str(value), True
+    if array.dtype.kind in "mM":
+        texts = [[_time_text(v) for v in row] for row in array] if array.ndim == 2 else [[str(array)]]
+        return ("   ".join(texts[0]), False) if array.size == 1 else (
+            "\n".join("   " + "   ".join(row) for row in texts), True)
+    if array.dtype.kind in "OU" and array.ndim == 2 and all(isinstance(v, str) for v in array.ravel()):
+        if isinstance(value, CharArray):
+            return "\n".join("    " + "".join(row) for row in np.asarray(array)), True
+        if array.size == 1:
+            return f'"{array[0, 0]}"', False
+        width = max((len(v) for v in array.ravel()), default=0) + 2
+        return "\n".join("    " + "    ".join(f'"{v}"'.ljust(width) for v in row) for row in array), True
     if array.dtype.kind not in "biufc":
         return str(value), True
     if array.size == 1:
@@ -1030,11 +1340,16 @@ def _format(value):
     finite = array[np.isfinite(array)] if not np.iscomplexobj(array) else array.real
     integral = not np.iscomplexobj(array) and np.all(np.equal(np.mod(finite, 1), 0))
     rows = []
+    largest = np.max(np.abs(finite[finite != 0]), initial=0)
+    if not integral and not np.iscomplexobj(array) and (largest >= 1e5 or 0 < largest < 1e-3):
+        texts = [[f"{v:.4e}" if np.isfinite(v) else _format_number(v) for v in row] for row in array]
+        width = max(len(cell) for row in texts for cell in row) + 3
+        return "\n".join("".join(cell.rjust(width) for cell in row) for row in texts), True
     for row in array:
         if integral:
             cells = [_format_number(v) for v in row]
         else:
-            cells = [_format_number(v) if not np.isfinite(v) or np.iscomplexobj(v) else f"{float(v):.4f}"
+            cells = [_format_number(v) if not v or not np.isfinite(v) or np.iscomplexobj(v) else f"{float(v):.4f}"
                      for v in row]
         rows.append(cells)
     width = max(len(cell) for row in rows for cell in row) + 3
@@ -1090,6 +1405,8 @@ def disp(value):
 
 def show(name, value):
     """Print ``name = value`` like a statement without a semicolon."""
+    if value is None:
+        return
     text, block = _format(value)
     if block:
         print(f"{name} =\n\n{text}\n")
@@ -1104,6 +1421,14 @@ def echo(value):
 
 
 # ---------------------------------------------------------------- language functions
+
+def error_from(identifier, message="", *values):
+    """An error object from an identifier, a message format and its values."""
+    from .display_m27 import sprintf
+
+    text = _text(message)
+    return MScriptError(_text(sprintf(text, *values)) if values else text, _text(identifier) or "")
+
 
 def error(*arguments):
     if not arguments:
@@ -1164,6 +1489,8 @@ def _warn(message, identifier=""):
 
 
 def rethrow(error_value):
+    if isinstance(error_value, (StructArray, dict)):
+        error(error_value)
     raise error_value
 
 
@@ -1215,6 +1542,60 @@ def pause(seconds=None, *arguments):
     return None
 
 
+def spread(target, produce, *steps):
+    """Assign one output of ``produce(count)`` to each element that the left side selects."""
+    last = steps[-1]
+    if isinstance(last, list):
+        base = target if len(steps) == 1 else _get_existing(target, steps[0])
+        shape = tuple(end(base, k, len(last)) for k in range(len(last)))
+        chosen = [np.arange(n) if s is COLON else _positions(s, n)[0] for s, n in zip(last, shape)]
+        places = [[float(p) + 1 for p in reversed(combination)]
+                  for combination in product(*(np.ravel(c) for c in reversed(chosen)))]
+        paths = [(*steps[:-1], place) for place in places]
+    else:
+        if len(steps) == 2 and not isinstance(steps[0], tuple):
+            paths = [steps]
+        else:
+            count = 1 if target is None or _is_empty_matrix(target) else end(target, 0, 1)
+            if len(steps) == 2:
+                if len(steps[0]) != 1:
+                    raise ValueError("Select the elements of a structure array with one index")
+                subs = steps[0][0]
+                numbers = np.arange(count) if subs is COLON else np.ravel(_positions(subs, count)[0])
+            else:
+                numbers = np.arange(count)
+            paths = [((float(p) + 1,), last) for p in numbers] if count != 1 or len(steps) == 2 else [(last,)]
+    if not paths:
+        return target
+    values = produce(len(paths))
+    values = list(values) if isinstance(values, (tuple, list)) else [values]
+    if len(values) < len(paths):
+        raise ValueError(f"The right side returned {len(values)} values but {len(paths)} were requested")
+    for path, value in zip(paths, values):
+        target = set(target, value, *path)
+    return target
+
+
+def feval(function, *arguments, nargout=1):
+    """Call a function given by a handle or its name, or evaluate a fitted object."""
+    text = _text(function)
+    if text is not None:
+        import builtins
+
+        scope = inspect.currentframe().f_back.f_globals
+        try:
+            function = scope[text]
+        except KeyError:
+            function = getattr(builtins, text, None)
+        if function is None:
+            raise NameError(f"Unknown function {text!r}")
+    if not callable(function):
+        from .optim_curve_m34 import feval as evaluate
+
+        return evaluate(function, *arguments)
+    return call(function, *arguments, nargout=nargout)
+
+
 def deal(*values, nargout=1):
     if len(values) == 1:
         return values[0] if nargout <= 1 else tuple(copy(values[0]) for _ in range(nargout))
@@ -1232,6 +1613,16 @@ def class_(value):
         return char("cell")
     if isinstance(value, (StructArray, dict)):
         return char("struct")
+    if isinstance(value, BaseException):
+        return char("MException")
+    if isinstance(value, TableArray):
+        return char("table")
+    if isinstance(value, Map):
+        return char("Map")
+    if hasattr(value, "free_symbols"):
+        return char("sym")
+    if is_handle(value) or getattr(value, "_mscript_handle", False):
+        return char(value.get("Type") if isinstance(value, Handle) else type(value).__name__)
     if callable(value):
         return char("function_handle")
     if isinstance(value, (bool, np.bool_)):
@@ -1281,6 +1672,10 @@ def isstruct(value):
 
 def size(value, *dimensions, nargout=1):
     """``size`` with one output per dimension, the last one folding the remaining dimensions."""
+    if isinstance(value, (HandleGroup, Handle)):
+        value = np.zeros((1, len(value) if isinstance(value, HandleGroup) else 1))
+    elif isinstance(value, Map):
+        value = np.zeros((len(value), 1))
     shape = value.shape if isinstance(value, StructArray) else (value.row_count, len(value.names)) \
         if isinstance(value, TableArray) else (
         (1, 1) if isinstance(value, (dict, str)) or callable(value) else _matrix(value).shape)
@@ -1299,15 +1694,21 @@ def stored(scope, name):
     return scope.get(name, _empty())
 
 
-def clear_variables(scope):
-    """Remove the workspace variables; functions defined by the translated file stay."""
+def clear_variables(scope, *names, keep=()):
+    """Remove all or the matching workspace variables; functions defined by the translated file stay."""
+    from fnmatch import fnmatchcase
+
+    kept = [f"{name}_" if name in ("lambda", "print", "char") else name for name in keep]
     for name in [n for n in scope if isinstance(n, str) and n.isidentifier() and not n.startswith("__")]:
         value = scope[name]
         if inspect.isfunction(value) and value.__name__ != "<lambda>":
             continue
-        if inspect.ismodule(value):
+        if inspect.ismodule(value) or any(fnmatchcase(name, pattern) for pattern in kept):
+            continue
+        if names and not any(fnmatchcase(name, pattern) for pattern in names):
             continue
         del scope[name]
+        value = None  # objects with a cleanup task end here
 
 
 def text(value):
@@ -1333,123 +1734,6 @@ def inputname(names, position):
     """The variable name of an argument of the calling statement, or '' for an expression."""
     k = int(np.asarray(position).reshape(-1)[0]) - 1
     return char(names[k] if 0 <= k < len(names) else "")
-
-
-class _Graphics:
-    """A graphics handle: the figure, the axes, or the objects that one command drew."""
-
-    _mscript_handle = True
-
-    def __init__(self, plots, kind, figure=None, axes=None, items=(), setter=None):
-        self.plots = plots
-        self.kind = kind
-        self.figure = figure
-        self.axes = axes
-        self.items = list(items)
-        self.setter = setter
-
-    def assign(self, name, value):
-        self.setter(self, name, value)
-
-    def __repr__(self):
-        return f"<{self.kind} handle>"
-
-
-_LINE_PROPERTIES = {"color": "Color", "linewidth": "LineWidth", "markersize": "MarkerSize",
-                    "linestyle": "LineStyle", "marker": "Marker", "displayname": "DisplayName"}
-
-
-def graphics_functions(plots):
-    """Graphics handles: ``gca``, ``gcf``, ``set`` and handles returned by drawing commands."""
-    from .plot_types import line_style
-    from .plots import _Series, _series
-
-    def gca():
-        return _Graphics(plots, "axes", plots._current(), plots._axes(), setter=graphics_set)
-
-    def gcf():
-        return _Graphics(plots, "figure", plots._current(), setter=graphics_set)
-
-    def graphics(command, *arguments, **properties):
-        name = getattr(command, "__name__", "")
-        if name == "figure":
-            command(*arguments, **properties)
-            return gcf()
-        if name in ("subplot", "nexttile", "axes"):
-            command(*arguments, **properties)
-            return gca()
-        axes = plots._axes()
-        before = [id(item) for item in axes.items]
-        command(*arguments, **properties)
-        axes = plots._axes()
-        drawn = [item for item in axes.items if id(item) not in before]
-        return _Graphics(plots, "line", plots._current(), axes, drawn, setter=graphics_set)
-
-    def update_lines(handle, changes):
-        for k, item in enumerate(handle.items):
-            if not isinstance(item, _Series):
-                continue
-            x = np.asarray(changes.get("xdata", item.x), dtype=float).reshape(-1)
-            y = np.asarray(changes.get("ydata", item.y), dtype=float).reshape(-1)
-            if x.size != y.size:
-                raise ValueError("XData and YData must have the same number of elements")
-            style = dict(item.style)
-            extra = {_LINE_PROPERTIES[key]: value for key, value in changes.items() if key in _LINE_PROPERTIES}
-            if extra:
-                style.update(line_style(None, **extra))
-            replacement = _series(x, y, style)
-            replacement.visible = changes.get("visible", "on" if item.visible else "off") != "off"
-            for position, existing in enumerate(handle.axes.items):
-                if existing is item:
-                    handle.axes.items[position] = replacement
-            handle.items[k] = replacement
-        if handle.figure is not None:
-            plots._changed(handle.figure)
-
-    def graphics_set(handle, *pairs):
-        if len(pairs) % 2:
-            raise ValueError("set needs property name and value pairs")
-        if isinstance(handle, (list, tuple)):
-            for item in handle:
-                graphics_set(item, *pairs)
-            return
-        if not isinstance(handle, _Graphics):
-            raise TypeError("set needs a graphics handle from gca, gcf or a drawing command")
-        ignored, line_changes = [], {}
-        for name, value in zip(pairs[::2], pairs[1::2]):
-            key = _text(name)
-            if key is None:
-                raise TypeError("Property names must be text")
-            lowered = key.lower()
-            plain = _text(value) if _text(value) is not None else value
-            if handle.kind == "line" and lowered in ("xdata", "ydata", "visible", *_LINE_PROPERTIES):
-                line_changes[lowered] = plain
-            elif handle.kind == "axes" and lowered in ("xscale", "yscale"):
-                if plain not in ("log", "linear"):
-                    raise ValueError(f"{key} must be 'log' or 'linear'")
-                axes = handle.axes or plots._axes()
-                scales = list(axes.scales)
-                scales[0 if lowered == "xscale" else 1] = plain
-                axes.scales = tuple(scales)
-                plots._changed(handle.figure or plots._current())
-            elif handle.kind == "axes" and lowered in ("xlim", "ylim", "zlim"):
-                getattr(plots, lowered)(value)
-            elif handle.kind == "axes" and lowered in ("xtick", "ytick"):
-                getattr(plots, lowered + "s")(value)
-            elif handle.kind == "axes" and lowered in ("xticklabel", "yticklabel"):
-                getattr(plots, lowered + "s")(plain)
-            elif handle.kind == "axes" and lowered in ("xgrid", "ygrid", "xminorgrid", "yminorgrid"):
-                plots.grid(plain)
-            elif handle.kind == "axes" and lowered == "box":
-                plots.box(plain)
-            else:
-                ignored.append(key)
-        if line_changes:
-            update_lines(handle, line_changes)
-        if ignored:
-            print(f"Warning: set ignored the unsupported properties {', '.join(ignored)}")
-
-    return {"gca": gca, "gcf": gcf, "graphics_set": graphics_set, "graphics": graphics}
 
 
 # ---------------------------------------------------------------- tables
@@ -1501,6 +1785,10 @@ def _table_set_field(table, name, value):
             else _text_list(rows, "RowNames")
         return _build_table(list(table.columns), table.row_count, names, row_names)
     columns, names = list(table.columns), list(table.names)
+    if _is_empty_matrix(value) and name in names and table.row_count:
+        keep = [k for k, n in enumerate(names) if n != name]
+        return TableArray(tuple(names[k] for k in keep), tuple(columns[k] for k in keep), table.row_count,
+                          table.row_names)
     column = _column(value)
     if table.names and column.shape[0] != table.row_count:
         if column.shape[0] == 1 and column.shape[1] == table.row_count:
@@ -1617,6 +1905,20 @@ def _table_subset(table, subs):
     selected = [table.columns[c][rows] for c in columns]
     row_names = None if table.row_names is None else tuple(table.row_names[r] for r in rows)
     return TableArray(tuple(table.names[c] for c in columns), tuple(selected), int(rows.size), row_names)
+
+
+def _table_delete(table, subs):
+    """``T(rows, :) = []`` and ``T(:, variables) = []``."""
+    rows, columns = _table_positions(table, subs)
+    if len(columns) == len(table.names):
+        keep = np.setdiff1d(np.arange(table.row_count), rows)
+        return TableArray(table.names, tuple(c[keep] for c in table.columns), int(keep.size),
+                          None if table.row_names is None else tuple(table.row_names[r] for r in keep))
+    if np.unique(rows).size != table.row_count:
+        raise IndexError("Delete whole rows or whole variables of a table")
+    keep = [k for k in range(len(table.names)) if k not in {int(c) for c in columns}]
+    return TableArray(tuple(table.names[k] for k in keep), tuple(table.columns[k] for k in keep), table.row_count,
+                      table.row_names)
 
 
 def _table_contents(table, subs):

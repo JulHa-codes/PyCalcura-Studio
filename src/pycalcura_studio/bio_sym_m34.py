@@ -5,9 +5,12 @@ Results are returned as strings (or lists/tuples of strings, integer arrays) so 
 SymPy is imported lazily through the shared helpers of the symbolic module.
 """
 
+import re
+
 import numpy as np
 
 from .symbolic_m33 import _default_variable, _expr, _is_variable, _sp
+from .text_chars_m26 import char_text
 
 
 def _s(value):
@@ -38,14 +41,34 @@ def _as_expr(eq):
     return e.lhs - e.rhs if isinstance(e, sp.Equality) else e
 
 
-def compose(f, g, x=None, z=None):
+def _format_rows(spec, values):
+    """One text per row of the values, formatted with the directives of ``spec``."""
+    from .display_m27 import sprintf
+
+    columns = [np.atleast_2d(np.asarray(v, dtype=object)) for v in values]
+    rows = max(c.shape[0] for c in columns)
+    if any(c.shape[0] not in (1, rows) for c in columns):
+        raise ValueError("The values need the same number of rows")
+    data = np.hstack([np.broadcast_to(c, (rows, c.shape[1])) for c in columns])
+    count = len(re.findall(r"%(?!%)", spec)) or 1
+    texts = [[str(sprintf(spec, *row[k:k + count])) for k in range(0, len(row), count)] for row in data]
+    return texts[0][0] if rows == 1 and len(texts[0]) == 1 else np.array(texts, dtype=object)
+
+
+def compose(f, g, x=None, z=None, *values):
     """Composition f(g(z)): the variable x of f is replaced by the expression g, which depends on z.
+
+    When f is a format text with directives such as %d, the remaining arguments are values
+    instead, and one text per row of values is returned.
 
     Without x the default variable of f is used. The result is returned as a string in terms of z (default: the
     default variable of g).
 
     Example: compose("x^2 + 1", "sin(t)", "x", "t")
     """
+    text = f if isinstance(f, str) else char_text(f)
+    if isinstance(text, str) and re.search(r"%[-+ 0#]*\d*(\.\d+)?[diouxXeEfFgGcs]", text):
+        return _format_rows(text, [v for v in (g, x, z) if v is not None] + list(values))
     fe, ge = _expr(f), _expr(g)
     x = _var(x, fe)
     result = fe.subs(x, ge)

@@ -43,6 +43,14 @@ def cat(dim, *arrays):
         raise ValueError("The result exceeds NumPy's 64-dimensional array limit")
     if not arrays:
         raise ValueError("Supply at least one array")
+    from .container_types_m26 import CellArray, StructArray, TableArray
+    from .text_chars_m26 import CharArray
+
+    if axis < 2 and any(isinstance(v, (CellArray, StructArray, TableArray, CharArray, str))
+                        or getattr(v, "dtype", np.dtype(float)).kind in "OUmM" for v in arrays):
+        from .mscript_runtime import matrix
+
+        return matrix(list(arrays)) if axis == 1 else matrix(*([v] for v in arrays))
     values = [_array(_numeric(value, "Input")) for value in arrays]
     if any(value.size for value in values):
         values = [value for value in values if value.size]
@@ -201,10 +209,16 @@ def sortrows(a, columns=None, direction=None, *, missing_placement="auto", compa
     """Stably sort dense matrix rows by signed 1-based columns or named directions.
 
     Use nargout=2 for the 1-based row permutation. The default compares
-    columns from left to right.
+    columns from left to right. Tables sort by variable names or numbers, with one direction per variable.
 
     Example: sortrows([[1, 5], [3, 2], [1, 7]], [1, -2], nargout=2)
     """
+    from .container_types_m26 import TableArray
+
+    if isinstance(a, TableArray):
+        from .text_sets_m41 import sort_table
+
+        return sort_table(a, columns, direction, nargout)
     value = _matrix(a)
     columns, numbers, direction = _row_parameters(value, columns, direction)
     _sort_options(missing_placement, comparison_method)
@@ -224,6 +238,22 @@ def _flags(options, *, occurrence=False, membership=False):
             or any(sum(option in group for option in options) > 1 for group in groups)):
         raise ValueError("Invalid or conflicting set options")
     return "rows" in options, "stable" in options, "last" in options
+
+
+def _is_characters(value):
+    from .text_chars_m26 import CharArray
+
+    return isinstance(value, CharArray)
+
+
+def _codes(value):
+    return np.ascontiguousarray(np.asarray(value)).view("=u4").reshape(np.shape(value))
+
+
+def _letters(codes):
+    from .text_chars_m26 import CharArray
+
+    return np.ascontiguousarray(np.asarray(codes).astype("=u4")).view("U1").reshape(np.shape(codes)).view(CharArray)
 
 
 def _set_data(a, rows):
@@ -277,7 +307,7 @@ def _set_order(value, rows, stable):
 
 
 def unique(a, *options, treat_missing_as_distinct=True, nargout=1):
-    """Return distinct dense values or rows with optional 1-based index mappings.
+    """Return distinct dense values, rows or texts with optional 1-based index mappings.
 
     Options are 'rows', 'stable' or 'sorted', and 'first' or 'last'. NaNs are
     distinct by default. Set treat_missing_as_distinct=False to group them.
@@ -287,6 +317,13 @@ def unique(a, *options, treat_missing_as_distinct=True, nargout=1):
     rows, stable, last = _flags(options, occurrence=True)
     if not isinstance(treat_missing_as_distinct, (bool, np.bool_, int)) or treat_missing_as_distinct not in (0, 1):
         raise ValueError("Treat missing as distinct must be a logical scalar")
+    from .text_sets_m41 import is_text, unique_texts
+
+    if is_text(a) and not rows:
+        return unique_texts(a, stable, last, nargout)
+    if _is_characters(a):
+        result = unique(_codes(a), *options, nargout=nargout)
+        return (_letters(result[0]), *result[1:]) if nargout > 1 else _letters(result)
     values = _set_data(a, rows)
     keys = _set_keys(values, rows, distinct=bool(treat_missing_as_distinct))
     groups = _first_indices(keys)
@@ -307,6 +344,13 @@ def unique(a, *options, treat_missing_as_distinct=True, nargout=1):
 
 def _binary_set(a, b, options, nargout, operation):
     rows, stable, _ = _flags(options)
+    from .text_sets_m41 import any_text, combine_texts
+
+    if not rows and any_text(a, b):
+        return combine_texts(a, b, operation, stable, nargout)
+    if _is_characters(a) and _is_characters(b):
+        result = _binary_set(_codes(a), _codes(b), options, nargout, operation)
+        return (_letters(result[0]), *result[1:]) if nargout > 1 else _letters(result)
     first, second = _paired_data(a, b, rows)
     akeys = _first_indices(_set_keys(first, rows))
     bkeys = _first_indices(_set_keys(second, rows))
@@ -374,13 +418,19 @@ def setxor(a, b, *options, nargout=1):
 
 
 def ismember(a, b, *options, nargout=1):
-    """Test exact set membership elementwise or with the 'rows' option.
+    """Test exact set membership of numbers or texts elementwise or with the 'rows' option.
 
     Use nargout=2 for the first 1-based match in B, or zero when absent.
 
     Example: ismember([[3, 1], [2, 3]], [3, 2, 3], nargout=2)
     """
     rows, _, _ = _flags(options, membership=True)
+    from .text_sets_m41 import any_text, member_characters, member_texts
+
+    if not rows and any_text(a, b):
+        return member_texts(a, b, nargout)
+    if not rows and _is_characters(a) and _is_characters(b):
+        return member_characters(a, b, nargout)
     first, second = _paired_data(a, b, rows)
     lookup = _first_indices(_set_keys(second, rows))
     locations = np.fromiter((lookup.get(key, -1) + 1 for key in _set_keys(first, rows)),

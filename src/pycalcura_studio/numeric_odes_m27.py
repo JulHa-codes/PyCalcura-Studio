@@ -13,8 +13,10 @@ from .solvers import _vector
 from .statistical_learning import _outputs
 
 
-_ODE = frozenset(("RelTol", "AbsTol", "MaxStep", "InitialStep"))
-_DDE = _ODE | {"Jumps"}
+_STEPS = frozenset(("RelTol", "AbsTol", "MaxStep", "InitialStep"))
+_ODE = _STEPS | {"Events", "Mass", "Refine", "Stats", "OutputFcn", "Vectorized", "Jacobian", "NormControl",
+                 "MaxOrder", "BDF", "OutputSel"}
+_DDE = _STEPS | {"Jumps"}
 _BVP = frozenset(("RelTol", "AbsTol", "NMax", "FJacobian", "BCJacobian"))
 _VODE = Lock()
 
@@ -54,7 +56,11 @@ def _getopt(allowed, options, name, default):
 
 
 def odeset(*args, **options):
-    """Create or merge supported explicit ODE options, including tolerances and maximum step.
+    """Create or merge options for ordinary differential equations.
+
+    RelTol, AbsTol, MaxStep and InitialStep control the steps. Events is a function of (t, y) that
+    returns values, stop flags and directions; Mass is a constant invertible mass matrix and Refine
+    the number of output points per step. The other names are stored, but do not change the result.
 
     Example: odeset("RelTol", 1e-5, AbsTol=1e-8)
     """
@@ -175,6 +181,10 @@ def _solution(solver, x, y, derivative, **extra):
 
 def _solve_ivp(name, fun, tspan, y0, options, nargout):
     settings = odeset({} if options is None else options)
+    if any(settings.get(key) is not None for key in ("Events", "Mass", "Refine")) and callable(fun):
+        from .ode_solvers_m41 import solve
+
+        return solve(name, fun, tspan, y0, options, nargout=nargout)
     times = _times(tspan)
     initial = _state(y0, "initial state", complex_ok=True)
     if nargout not in (1, 2):

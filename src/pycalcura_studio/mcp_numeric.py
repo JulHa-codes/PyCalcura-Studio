@@ -12,7 +12,10 @@ from .text_chars_m26 import decode_char, encode_char
 
 # File access is not offered to remote MCP clients.
 _FILE_FUNCTIONS = frozenset(("fileread", "readlines", "writematrix", "writetable", "writecell", "csvread",
-                             "csvwrite", "dlmread", "dlmwrite", "importdata", "imread", "imwrite"))
+                             "csvwrite", "dlmread", "dlmwrite", "importdata", "imread", "imwrite",
+                             "fopen", "fclose", "fgetl", "fgets", "feof", "ftell", "frewind", "fseek", "ferror",
+                             "fread", "fwrite", "fscanf", "textscan", "dir", "ls", "mkdir", "rmdir", "copyfile",
+                             "movefile", "delete", "getenv", "setenv", "system", "ver", "tic", "toc"))
 _CALLBACK_FUNCTIONS = frozenset(("fminbnd", "fminsearch", "fzero", "lsqcurvefit", "lsqnonlin",
                                  "ode45", "ode15s", "fsolve", "fminunc", "fmincon",
                                  "fgoalattain", "fminimax", "patternsearch", "ga", "particleswarm",
@@ -61,6 +64,15 @@ _MODEL_FUNCTIONS |= frozenset((
     "optimizer_solve", "optimizer_report", "network_create", "network_train", "network_predict",
     "network_evaluate", "network_summary", "NetworkBuilder"))
 _FILE_FUNCTIONS |= frozenset(("network_save", "network_load"))
+
+# M41: files, sound and dialog windows belong to the computer of the session.
+_FILE_FUNCTIONS |= frozenset((
+    "xlsread", "xlswrite", "writelines", "zip", "unzip", "imfinfo", "writestruct", "readstruct",
+    "audioread", "audiowrite", "audioinfo", "sound", "soundsc",
+    "msgbox", "errordlg", "warndlg", "helpdlg", "questdlg", "inputdlg", "listdlg", "uigetfile", "uiputfile",
+    "uigetdir", "waitbar"))
+_CALLBACK_FUNCTIONS |= frozenset(("pdepe", "quadl", "quadv", "dblquad", "triplequad"))
+_MODEL_FUNCTIONS |= frozenset(("fitctree", "fitrtree", "fitcsvm", "fitcecoc", "designfilt"))
 
 _NONFINITE = {"NaN": float("nan"), "Infinity": float("inf"), "-Infinity": float("-inf")}
 _READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}

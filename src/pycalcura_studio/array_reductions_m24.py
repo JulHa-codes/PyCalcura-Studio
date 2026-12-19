@@ -149,7 +149,7 @@ def _sort(a, dim, descending, placement, comparison, count, nargout):
 
 
 def sort(a, dim=None, direction="ascend", *, missing_placement="auto", comparison_method="auto", nargout=1):
-    """Stably sort each numeric slice along a 1-based dimension.
+    """Stably sort each numeric slice along a 1-based dimension, or a row or column of texts.
 
     Select ascending or descending order, NaN placement, and real or
     magnitude comparison. Use nargout=2 for 1-based permutation indices.
@@ -160,6 +160,10 @@ def sort(a, dim=None, direction="ascend", *, missing_placement="auto", compariso
         direction, dim = dim, None
     if direction not in ("ascend", "descend"):
         raise ValueError("Direction must be 'ascend' or 'descend'")
+    from .text_sets_m41 import is_text, sort_texts
+
+    if is_text(a):
+        return sort_texts(a, direction == "descend", nargout)
     return _sort(a, dim, direction == "descend", missing_placement, comparison_method, None, nargout)
 
 

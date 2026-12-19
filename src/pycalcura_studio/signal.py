@@ -108,6 +108,10 @@ def filter(b, a, x=_OMITTED_SIGNAL, zi=None, dim=None, *, return_state=False):
 
     Example: y, zf = filter([1, 1], 1, [1, 2, 3], return_state=True)
     """
+    if getattr(b, "_digital_filter", False):
+        if x is not _OMITTED_SIGNAL or zi is not None or dim is not None or return_state:
+            raise TypeError("A filter object takes only the signal")
+        return b.apply(a)
     if x is _OMITTED_SIGNAL:
         if zi is not None or dim is not None or return_state:
             raise TypeError("Digital filtering requires an input signal x")
@@ -185,7 +189,7 @@ def butter(n, Wn, ftype=None):
     return scipy_butter(order, cutoff[0] if cutoff.size == 1 else cutoff, btype=ftype)
 
 
-def freqz(b, a, n=512, range_or_fs=None, fs=None):
+def freqz(b, a=1, n=512, range_or_fs=None, fs=None):
     """Return the digital transfer-function response (h, w) at n evenly spaced frequencies.
 
     The grid covers a half-circle in radians per sample by default. Supply
@@ -196,6 +200,9 @@ def freqz(b, a, n=512, range_or_fs=None, fs=None):
     """
     from scipy.signal import freqz as scipy_freqz
 
+    if getattr(b, "_digital_filter", False):  # freqz(d), freqz(d, n) and freqz(d, n, fs)
+        count = 512 if a is None or np.size(a) == 1 and np.ravel(a)[0] == 1 else a
+        return freqz(b.Numerator, b.Denominator, count, range_or_fs if np.size(n) == 1 and n == 512 else n, fs)
     b = _vector(b, "Numerator").reshape(-1)
     a = _vector(a, "Denominator").reshape(-1)
     if not np.any(a):

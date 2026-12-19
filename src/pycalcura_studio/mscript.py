@@ -275,7 +275,9 @@ class _Lexer:
                 position = found + 1
                 continue
             end = position
-            while end < len(text) and text[end] not in " \t,;%":
+            depth = 0
+            while end < len(text) and (text[end] not in " \t,;%" or depth and match[0] == "syms"):
+                depth += (text[end] == "(") - (text[end] == ")")
                 end += 1
             words.append(text[position:end])
             position = end
@@ -640,7 +642,10 @@ class _Parser:
         self.expect("=")
         value = self.expression()
         display = self.terminator()
-        return _Assign(start.line, start.col, targets, value, display)
+        node = _Assign(start.line, start.col, targets, value, display)
+        node.spread = len(targets) == 1 and (
+            isinstance(targets[0], _Field) or isinstance(targets[0], _Index) and targets[0].brace)
+        return node
 
     def body_until(self, enders):
         body, stop = self.block(enders)
@@ -965,6 +970,10 @@ class _Parser:
             if token.kind == "op" and token.text == ":" and self.colon_is_argument():
                 self.advance()
                 args.append(_Colon(token.line, token.col))
+            elif closing == ")" and token.kind == "name" and self.peek().kind == "op" and self.peek().text == "=":
+                self.advance()  # name=value is a pair of arguments
+                self.advance()
+                args.extend((_Str(token.line, token.col, token.text, False), self.expression()))
             else:
                 args.append(self.expression())
             if self.take(closing):
@@ -1091,6 +1100,36 @@ def _walk_statements(statements):
             yield from _walk_statements(statement.handler)
 
 
+_STRING_CALLS = frozenset(("string", "strings", "compose", "join"))
+
+
+def _string_names(bodies):
+    """Names that a script assigns a double-quoted string or a value built from one."""
+    names = set()
+    while True:
+        size = len(names)
+        for statement in _walk_statements(bodies):
+            if isinstance(statement, _Assign) and len(statement.targets) == 1 \
+                    and isinstance(statement.targets[0], _Name) and _is_string(statement.value, names):
+                names.add(statement.targets[0].name)
+        if len(names) == size:
+            return names
+
+
+def _is_string(node, names):
+    if isinstance(node, _Str):
+        return node.double
+    if isinstance(node, _Name):
+        return node.name in names
+    if isinstance(node, _Binary):
+        return node.op == "+" and (_is_string(node.left, names) or _is_string(node.right, names))
+    if isinstance(node, _Matrix):
+        return not node.cell and any(_is_string(item, names) for row in node.rows for item in row)
+    if isinstance(node, _Index) and not node.brace and isinstance(node.target, _Name):
+        return node.target.name in names or node.target.name in _STRING_CALLS
+    return False
+
+
 def _root(node):
     while isinstance(node, (_Index, _Field)):
         node = node.target
@@ -1109,6 +1148,7 @@ def _assigned(statements):
             names.update(statement.names)
         elif isinstance(statement, _Try) and statement.identifier:
             names.add(statement.identifier)
+        names.update(_symbol_names(statement))
         for target in targets:
             root = _root(target)
             if isinstance(root, _Name):
@@ -1116,6 +1156,29 @@ def _assigned(statements):
                 if root is not target:
                     mutated.add(root.name)
     return names, mutated
+
+
+_ASSUMPTIONS = ("real", "positive", "integer", "rational")
+
+
+def _symbol_words(statement):
+    """The words of a ``syms`` statement, or an empty list."""
+    if isinstance(statement, _Command) and statement.name == "syms":
+        return statement.words
+    if isinstance(statement, _ExprStmt) and isinstance(statement.expr, _Index) \
+            and isinstance(statement.expr.target, _Name) and statement.expr.target.name == "syms" \
+            and all(isinstance(a, _Str) for a in statement.expr.args):
+        return [word for a in statement.expr.args for word in a.value.split()]
+    return []
+
+
+def _symbol_names(statement):
+    """Variables that a ``syms`` statement creates; ``f(t)`` creates both names."""
+    names = set()
+    for word in _symbol_words(statement):
+        if word not in _ASSUMPTIONS:
+            names.update(re.findall(r"[A-Za-z]\w*", word))
+    return names
 
 
 def _expressions(statement):
@@ -1183,7 +1246,8 @@ def _expression_uses(node, variables, found, bound):
         return
     if isinstance(node, _Index) and isinstance(node.target, _Name) and node.target.name not in variables \
             and node.target.name not in bound:
-        found.append((node.target.name, node.target.line, node.target.col, True))
+        literal = node.brace or any(isinstance(a, (_Str, _Handle, _Anonymous)) for a in node.args)
+        found.append((node.target.name, node.target.line, node.target.col, True if literal else "index"))
         for arg in node.args:
             _expression_uses(arg, variables, found, bound)
         return
@@ -1194,7 +1258,7 @@ def _expression_uses(node, variables, found, bound):
         dotted = _dotted(node.target)
         root = _root(node)
         if isinstance(root, _Name) and root.name not in variables and root.name not in bound \
-                and "." in dotted and dotted != "containers.Map":
+                and "." in dotted and dotted != "containers.Map" and _package_function(node.target) is None:
             found.append((dotted, root.line, root.col, True))
             for arg in node.args:
                 _expression_uses(arg, variables, found, bound)
@@ -1205,6 +1269,11 @@ def _expression_uses(node, variables, found, bound):
 
 # ======================================================================= names
 
+from .mscript_calls_m41 import ADAPTED  # noqa: E402
+from .mscript_graphics_m41 import AUTOPLOTS  # noqa: E402
+from .mscript_text_m41 import TEXT  # noqa: E402
+from .plot_style_m41 import PROPERTIES as _STYLE_PROPERTIES  # noqa: E402
+
 _CONSTANTS = {
     "pi": "pi()", "eps": "eps()", "Inf": "Inf()", "inf": "Inf()", "NaN": "NaN()", "nan": "NaN()",
     "i": "1j", "j": "1j", "true": "True", "false": "False",
@@ -1214,8 +1283,10 @@ _CONSTANT_CALLS = {"pi", "eps", "Inf", "inf", "NaN", "nan", "true", "false"}
 _LANGUAGE = {
     "error": "__mscript_error", "warning": "__mscript_warning", "rethrow": "__mscript_rethrow",
     "assert": "__mscript_assert", "tic": "__mscript_tic", "toc": "__mscript_toc", "clc": "__mscript_clc",
-    "drawnow": "__mscript_drawnow", "format": "__mscript_format", "pause": "__mscript_pause",
-    "shading": "__mscript_shading", "deal": "__mscript_deal", "class": "__mscript_class",
+    "drawnow": "__mscript_drawnow", "zoom": "__mscript_drawnow", "pan": "__mscript_drawnow",
+    "rotate3d": "__mscript_drawnow", "datacursormode": "__mscript_drawnow", "brush": "__mscript_drawnow",
+    "format": "__mscript_format", "pause": "__mscript_pause",
+    "deal": "__mscript_deal", "feval": "__mscript_feval", "class": "__mscript_class",
     "func2str": "__mscript_func2str", "str2func": "__mscript_str2func", "isstruct": "__mscript_isstruct",
     "more": "__mscript_format", "beep": "__mscript_clc", "commandwindow": "__mscript_clc",
     "range": "__mscript_range_of", "inputname": "__mscript_inputname", "gca": "__mscript_gca",
@@ -1223,10 +1294,39 @@ _LANGUAGE = {
     "values": "__mscript_values", "isKey": "__mscript_isKey", "remove": "__mscript_remove",
     "timeit": "__mscript_timeit", "celldisp": "__mscript_celldisp", "lastwarn": "__mscript_lastwarn",
     "exist": "__mscript_exist", "display": "__mscript_display", "disp": "__mscript_disp",
+    "narginchk": "__mscript_narginchk", "nargoutchk": "__mscript_nargoutchk",
+    "get": "__mscript_graphics_get", "groot": "__mscript_groot", "findobj": "__mscript_findobj",
+    "findall": "__mscript_findobj", "ishandle": "__mscript_ishandle", "isgraphics": "__mscript_ishandle",
+    "ishghandle": "__mscript_ishandle", "delete": "__mscript_remove_object", "print": "__mscript_print",
+    "saveas": "__mscript_save_figure", "savefig": "__mscript_save_figure",
+    "parula": "__mscript_default_colors", "allchild": "__mscript_children", "gobjects": "__mscript_gobjects",
+    "eval": "__mscript_eval", "evalc": "__mscript_evalc", "evalin": "__mscript_evalin",
+    "assignin": "__mscript_assignin", "load": "__mscript_load", "save": "__mscript_save",
+    "exit": "__mscript_quit", "quit": "__mscript_quit", "input": "__mscript_input", "type": "__mscript_type",
+    **{name: f"__mscript_{name}" for name in """
+        setappdata getappdata isappdata rmappdata guidata who whos lasterr mfilename onCleanup inline
+        verLessThan license usejava isdeployed ismcc MException inputParser isobject clearvars
+    """.split()},
 }
+# Functions that call the method of their first argument: ``parse(p, ...)`` is ``p.parse(...)``.
+_METHODS = frozenset("addRequired addOptional addParameter addParamValue addSwitch parse getReport throw".split())
+# Language functions whose result a statement without a semicolon displays.
+_LANGUAGE_ECHO = frozenset("""
+    feval
+    get ishandle isgraphics ishghandle mfilename class func2str exist isKey keys values getappdata isappdata guidata
+    verLessThan license usejava isdeployed inline isstruct range lasterr lastwarn findobj toc
+""".split())
+# Statements that create variables whose names are only known when the script runs.
+_DYNAMIC = frozenset("eval evalc evalin assignin".split())
+# Another name of a command in this application.
+_ALIASES = {"int": "symint", "mat" + "labFunction": "sym2func"}
+# Functions in packages, by the name behind the package.
+_PACKAGE_FUNCTIONS = {"lang.makeValidName": "makeValidName", "lang.makeUniqueStrings": "makeUniqueStrings",
+                      "net.URLEncode": "urlencode"}
+_COLORMAP_NAMES = {"parula": "calcura"}
 # Commands that return one-dimensional arrays, which scripts treat as row vectors.
 _ROW_RESULTS = frozenset({"linspace", "logspace", "randperm", "primes", "histcounts"})
-_LANGUAGE_NARGOUT = {"deal", "lastwarn"}
+_LANGUAGE_NARGOUT = {"deal", "feval", "lastwarn", "lasterr", "fileattrib"}
 # Functions whose first text argument is data: a literal stays a character array there, while
 # later literals are options and become Python strings.
 _CHAR_FIRST = frozenset("""
@@ -1237,22 +1337,35 @@ _CHAR_FIRST = frozenset("""
     circshift isrow iscolumn isvector isscalar
 """.split())
 # Functions whose text arguments are all data.
-_CHAR_ALL = frozenset("struct strcat strvcat horzcat vertcat cat char cell2struct cellstr".split())
-_UNTRANSLATABLE = frozenset(("eval", "evalin", "evalc", "assignin", "input",
-                             "keyboard", "dbstop"))
-# Property names that graphics commands accept as keywords.
+_CHAR_ALL = frozenset("""struct strcat strvcat horzcat vertcat cat char cell2struct cellstr
+    double single int8 int16 int32 int64 uint8 uint16 uint32 uint64""".split())
+_UNTRANSLATABLE = frozenset(("keyboard", "dbstop"))
+# Property names that graphics commands accept as keywords, by their lower-case form.
 _PROPERTY_NAMES = {name.lower(): name for name in """
-    Color LineWidth MarkerSize LineStyle Marker MarkerFaceColor MarkerEdgeColor DisplayName FontSize
-    FontWeight Location FaceColor EdgeColor FaceAlpha EdgeAlpha BarWidth BaseValue Alpha Orientation
-    Normalization NumBins BinWidth BinEdges LevelList ShowText Interpreter HorizontalAlignment
-    VerticalAlignment Rotation Visible AlignVertexCenters MarkerIndices
+    FontSize FontWeight FontName FontAngle Location BarWidth BaseValue Alpha Orientation Normalization NumBins BinWidth
+    BinEdges BinLimits BinMethod BinCounts DisplayStyle LevelList LevelStep Interpreter HorizontalAlignment
+    VerticalAlignment Rotation Visible Units Position Parent BackgroundColor Margin NumColumns TextColor Box
+    TileSpacing Padding Labels Notch Whisker Symbol Colors Widths GroupNames Label LabelOrientation
+    LabelHorizontalAlignment LabelVerticalAlignment Ticks TickLabels Limits Direction ShowArrowHead AutoScale
+    AutoScaleFactor MaxHeadSize Horizontal CapSize Name NumberTitle MenuBar ToolBar Resize WindowStyle
+    PaperPosition PaperUnits PaperSize PaperOrientation PaperPositionMode Renderer InvertHardcopy
+    DockControls WindowState OuterPosition InnerPosition CloseRequestFcn XLim YLim ZLim XTick YTick
+    XTickLabel YTickLabel XScale YScale XGrid YGrid NextPlot DataAspectRatio ColorOrder XAxisLocation YAxisLocation
+    XData YData ZData MaximumNumPoints String HeadStyle HeadLength HeadWidth FitBoxToText Resolution ContentType
+    Style MarkerSize Edges Vertices Faces FaceVertexCData Jitter XJitter YJitter Title Subtitle TitlePosition
+    LineStyleOrder LegendVisible ColorMap TickDir GridLineStyle DisplayNames InitialMagnification Border Reduce
+    DisplayRange XLabel YLabel ZLabel
 """.split()}
+_PROPERTY_NAMES.update(_STYLE_PROPERTIES)
 _NO_ECHO = frozenset("""
     disp display fprintf print printf rng clear close clf figure hold grid axis title xlabel ylabel
     zlabel legend subplot colorbar colormap view xlim ylim zlim plot plot3 surf mesh contour contourf
     scatter scatter3 bar barh histogram stairs stem area errorbar semilogx semilogy loglog imagesc
     sgtitle tiledlayout nexttile xline yline exportgraphics savefig saveas cd addpath rmpath
     save load savemat loadmat help syms writetable writematrix mkdir delete set
+    text line fill patch pie quiver polarplot polar pcolor surfc meshc contour3 fplot fimplicit imshow image
+    syms cla axes annotation light lighting material camlight sgtitle who whos eval evalc evalin assignin setappdata
+    heatmap hist shading zticks zticklabels frewind setenv ver copyfile movefile rmdir tic
 """.split())
 _PYTHON_RESERVED = frozenset(keyword.kwlist) | {"locals", "globals", "print", "char"}
 
@@ -1277,10 +1390,10 @@ def _number(text):
 
 @lru_cache(maxsize=1)
 def _catalog_signatures():
-    from . import catalog
+    from . import catalog, data_import
     from .plots import PlotStore
 
-    functions = dict(catalog.numeric_functions())
+    functions = {**catalog.numeric_functions(), **data_import.commands()}
     graphics = PlotStore().commands()
     functions.update(graphics)
     return functions, frozenset(graphics)
@@ -1311,15 +1424,197 @@ class _Unit:
     script: bool
     names: dict = field(default_factory=dict)  # function name -> Python name
     primary: Optional[str] = None
+    known: frozenset = frozenset()  # variables that exist before the script runs
     comments: dict = field(default_factory=dict)
 
 
-def _parse(source, filename):
+class _Requested(int):
+    """A number of outputs that generated code reads from its ``nargout`` argument."""
+
+    def __format__(self, specification):
+        return "nargout"
+
+    __str__ = __repr__ = lambda self: "nargout"
+
+
+def node_words_only(names):
+    """Whether ``clear`` names only loaded code, which this application does not need to clear."""
+    return bool(names) and all(n in ("functions", "classes", "mex", "import", "java", "figures") for n in names)
+
+
+@lru_cache(maxsize=None)
+def _needs_arguments(name):
+    declared = _signature_of(name)
+    return declared is not None and any(
+        p.default is Parameter.empty and p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+        for p in declared.parameters.values())
+
+
+def _package_function(node):
+    if not isinstance(node, _Field) or node.name is None:
+        return None
+    return _PACKAGE_FUNCTIONS.get(_dotted(node).partition(".")[2])
+
+
+def _is_dynamic(statements):
+    """Whether the statements create variables whose names are only known at run time."""
+    for statement in _walk_statements(statements):
+        if isinstance(statement, _Command) and statement.name in ("load", "eval"):
+            return True
+        if isinstance(statement, _ExprStmt):
+            target = statement.expr.target if isinstance(statement.expr, _Index) else statement.expr
+            if isinstance(target, _Name) and target.name == "load":
+                return True
+        if any(_mentions_expression(e, name) for e in _expressions(statement) for name in _DYNAMIC):
+            return True
+    return False
+
+
+def _handle_variables(statements):
+    """Variables that only ever hold function handles."""
+    handles, others = set(), set()
+    for statement in _walk_statements(statements):
+        if isinstance(statement, _Assign):
+            for target in statement.targets:
+                if isinstance(target, _Name):
+                    single = len(statement.targets) == 1 and isinstance(statement.value, (_Anonymous, _Handle))
+                    (handles if single else others).add(target.name)
+    return handles - others
+
+
+def _literal_eval(node):
+    """The texts of ``eval('...')`` with literal arguments, or None."""
+    if isinstance(node, _Index) and not node.brace and isinstance(node.target, _Name) and node.target.name == "eval" \
+            and 1 <= len(node.args) <= 2 and all(isinstance(a, _Str) for a in node.args):
+        return [a.value for a in node.args]
+    return None
+
+
+def _relocate(value, line):
+    """Move a parsed part to one source line."""
+    if isinstance(value, list):
+        return [_relocate(item, line) for item in value]
+    if isinstance(value, tuple):
+        return tuple(line if k == 0 and type(item) is int else _relocate(item, line) for k, item in enumerate(value))
+    if isinstance(value, _Node):
+        for name in value.__dataclass_fields__:
+            current = getattr(value, name)
+            if name in ("line", "end_line", "else_line", "catch_line"):
+                setattr(value, name, line)
+            elif isinstance(current, (list, tuple, _Node)):
+                setattr(value, name, _relocate(current, line))
+    return value
+
+
+def _parse_text(text, filename, line):
+    """Statements of text that runs at ``line``, or None when it is not valid on its own."""
+    try:
+        statements, functions = _Parser(_Lexer(text, filename).run(), filename).parse_file()
+    except (MScriptImportError, RecursionError):
+        return None
+    return None if functions else _relocate(statements, line)
+
+
+def _rewrite(statements, change):
+    """Replace statements in all nested blocks; ``change`` returns a list of statements or None."""
+    result = []
+    for statement in statements:
+        if isinstance(statement, _If):
+            statement.clauses = [(line, condition, _rewrite(body, change)) for line, condition, body in statement.clauses]
+            statement.orelse = _rewrite(statement.orelse, change) if statement.orelse is not None else None
+        elif isinstance(statement, (_For, _While)):
+            statement.body = _rewrite(statement.body, change)
+        elif isinstance(statement, _Switch):
+            statement.cases = [(line, value, _rewrite(body, change)) for line, value, body in statement.cases]
+            if statement.otherwise is not None:
+                statement.otherwise = (statement.otherwise[0], _rewrite(statement.otherwise[1], change))
+        elif isinstance(statement, _Try):
+            statement.body = _rewrite(statement.body, change)
+            statement.handler = _rewrite(statement.handler, change)
+        replacement = change(statement)
+        result.extend([statement] if replacement is None else replacement)
+    return result
+
+
+def _inline_eval(statement, filename):
+    """Code in literal ``eval`` texts takes part in the translation like any other code."""
+    line = statement.line
+    if isinstance(statement, _ExprStmt):
+        texts = _literal_eval(statement.expr)
+        if texts is None:
+            return None
+        bodies = [_parse_text(text, filename, line) for text in texts]
+        if None in bodies:
+            return None
+        return bodies[0] if len(bodies) == 1 else [
+            _Try(line, statement.col, bodies[0], line, None, bodies[1], line)]
+    if isinstance(statement, _Assign):
+        texts = _literal_eval(statement.value)
+        if texts is not None and len(texts) == 1:
+            body = _parse_text(f"__mscript_value = {texts[0].strip().rstrip(';')};".replace("__mscript_value", "x"),
+                               filename, line)
+            if body is not None and len(body) == 1 and isinstance(body[0], _Assign):
+                statement.value = body[0].value
+    return None
+
+
+_PRECEDENCE = {"||": 1, "&&": 2, "|": 3, "&": 4, "==": 5, "~=": 5, "!=": 5, "<": 5, "<=": 5, ">": 5, ">=": 5, "+": 7,
+               "-": 7, "*": 8, "/": 8, "\\": 8, ".*": 8, "./": 8, ".\\": 8, "^": 10, ".^": 10}
+
+
+def _unparse(node, outer=0):
+    """Source text of an expression, as ``func2str`` shows it."""
+    if isinstance(node, _Num):
+        return node.text
+    if isinstance(node, _Str):
+        quote = '"' if node.double else "'"
+        return quote + node.value.replace(quote, quote * 2) + quote
+    if isinstance(node, _Name):
+        return node.name
+    if isinstance(node, _End):
+        return "end"
+    if isinstance(node, _Colon):
+        return ":"
+    if isinstance(node, _Binary):
+        level = _PRECEDENCE.get(node.op, 1)
+        text = _unparse(node.left, level) + node.op + _unparse(node.right, level + 1)
+    elif isinstance(node, _Unary):
+        level, text = 9, node.op + _unparse(node.operand, 9)
+    elif isinstance(node, _Transpose):
+        level, text = 10, _unparse(node.operand, 10) + ("'" if node.conjugate else ".'")
+    elif isinstance(node, _Range):
+        level = 6
+        text = ":".join(_unparse(n, 7) for n in (node.start, node.step, node.stop) if n is not None)
+    elif isinstance(node, _Index):
+        left, right = "{}" if node.brace else "()"
+        return _unparse(node.target, 11) + left + ",".join(map(_unparse, node.args)) + right
+    elif isinstance(node, _Field):
+        return _unparse(node.target, 11) + "." + (node.name if node.dynamic is None else f"({_unparse(node.dynamic)})")
+    elif isinstance(node, _Matrix):
+        left, right = "{}" if node.cell else "[]"
+        return left + ";".join(",".join(map(_unparse, row)) for row in node.rows) + right
+    elif isinstance(node, _Anonymous):
+        level, text = 0, f"@({','.join(node.params)}){_unparse(node.body)}"
+    elif isinstance(node, _Handle):
+        return "@" + node.name
+    else:
+        return "..."
+    return f"({text})" if level < outer else text
+
+
+def _parse(source, filename, known=frozenset()):
     normalized = source.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
     for number, line in enumerate(normalized.split("\n"), 1):
         if "\x00" in line:
             raise MScriptImportError(filename, number, line.index("\x00") + 1, "Unexpected NUL character")
+    from .mscript_arguments_m41 import ArgumentsError, expand
+
+    try:
+        normalized = expand(normalized)
+    except ArgumentsError as error:
+        raise MScriptImportError(filename, error.line, 1, str(error)) from None
     lexer = _Lexer(normalized, filename)
+    lexer.variables |= known
     tokens = lexer.run()
     parser = _Parser(tokens, filename)
     try:
@@ -1327,9 +1622,12 @@ def _parse(source, filename):
     except RecursionError:
         raise MScriptImportError(filename, parser.token.line, parser.token.col,
                                  "Expression is nested too deeply") from None
+    statements = _rewrite(statements, lambda s: _inline_eval(s, filename))
+    for function in _all_functions(functions):
+        function.body = _rewrite(function.body, lambda s: _inline_eval(s, filename))
     significant = [s for s in statements]
     script = bool(significant) or not functions
-    unit = _Unit(filename, statements, functions, script, comments=lexer.comments)
+    unit = _Unit(filename, statements, functions, script, comments=lexer.comments, known=frozenset(known))
     return unit, lexer.comments, len(normalized.split("\n"))
 
 
@@ -1372,6 +1670,11 @@ class _Scope:
             self.params = []
             self.persistent = set()
             self.globals = set()
+        statements = function.body if function is not None else unit.statements
+        self.dynamic = parent.dynamic if parent is not None else _is_dynamic(statements)
+        self.handles = parent.handles if parent is not None else _handle_variables(statements)
+        if function is None:
+            self.variables |= unit.known
         if parent is not None:
             self.variables |= parent.variables
         self.switches = 0
@@ -1392,6 +1695,18 @@ class _Generator:
         self.signatures = {}
         self.notes = []
         self.functions = {}  # Python name -> _Function, for every translated function
+        self.short_calls = set()
+        self.keeps_source = self.mentioned("func2str")
+        self.notes_errors = self.mentioned("lasterr") or self.mentioned("lasterror")
+        self.uses_ans = self.mentioned("ans")
+        self.string_names = _string_names([s for unit in units for body in (
+            unit.statements, *(f.body for f in _all_functions(unit.functions))) for s in body])
+        self.symbolic = any(self.mentioned(name) for name in ("syms", "sym", "str2sym", "symfun"))
+
+    def mentioned(self, name):
+        return any(_mentions(statement, name) for unit in self.units
+                   for body in [unit.statements, *(f.body for f in _all_functions(unit.functions))]
+                   for statement in body)
 
     def error(self, node, message, unit=None):
         filename = (unit or self.current_unit).filename
@@ -1417,8 +1732,12 @@ class _Generator:
                 return "local", other.names[name]
         if name == "size":
             return "size", "size"
+        if name in _METHODS:
+            return "method", name
         if name in _LANGUAGE:
             return "language", _LANGUAGE[name]
+        if name in _ALIASES and _ALIASES[name] in self.available:
+            return "catalog", _ALIASES[name]
         if name in _CONSTANT_CALLS:
             return "catalog", name if name not in ("inf", "nan") else {"inf": "Inf", "nan": "NaN"}[name]
         if name in self.available:
@@ -1462,7 +1781,11 @@ class _Generator:
                     return "nargin"
                 scope.uses_nargout = True
                 return "nargout"
+            if scope.dynamic:
+                return f"__mscript_variable({name!r})"
             self.error(node, f"Unknown variable {name!r}; define it before using it")
+        if kind == "catalog" and scope.dynamic and name not in _CONSTANT_CALLS and _needs_arguments(name):
+            return f"__mscript_variable({name!r})"
         return self.call(node, scope, name, [], 1)
 
     def expr_End(self, node, scope, ends=None, **_):
@@ -1499,6 +1822,11 @@ class _Generator:
             return self.condition(node, scope, ends)
         left = self.operand(node.left, scope, ends)
         right = self.operand(node.right, scope, ends)
+        if self.symbolic and op in ("+", "-", ".*", "./", "/"):
+            return f"__mscript_symbolic({op[-1]!r}, {left}, {right})"
+        if op == "+" and _is_string(node, self.string_names) and not (
+                isinstance(node.left, _Str) and isinstance(node.right, _Str)):
+            return f"__mscript_plus({left}, {right})"
         if op in ("+", "-"):
             return f"({left} {op} {right})"
         if op == ".*":
@@ -1519,6 +1847,8 @@ class _Generator:
             return f"__mscript_mpower({left}, {right})"
         if op == ".^":
             return f"__mscript_power({left}, {right})"
+        if op == "==" and self.symbolic:
+            return f"__mscript_eq({left}, {right})"
         if op in ("==", "<", "<=", ">", ">="):
             return f"({left} {op} {right})"
         if op in ("~=", "!="):
@@ -1583,8 +1913,39 @@ class _Generator:
         params = []
         for k, param in enumerate(node.params):
             params.append(f"__mscript_unused{k}" if param == "~" else _python_name(param))
-        body = self.expression(node.body, inner)
-        return f"(lambda {', '.join(params)}: {body})" if params else f"(lambda: {body})"
+        body, passes = self.forwarding_body(node.body, inner)
+        if passes:
+            variadic = params and params[-1] == "varargin"
+            params += ["nargout=1"] if variadic else ["*", "nargout=1"]
+        if "varargin" in params:
+            body = f"(lambda varargin: {body})(__mscript_varargin(varargin))"
+            params[params.index("varargin")] = "*varargin"
+        source = f"(lambda {', '.join(params)}: {body})" if params else f"(lambda: {body})"
+        if self.keeps_source:
+            return f"__mscript_function({source}, {_unparse(node)!r})"
+        return source
+
+    def forwarding_body(self, node, scope):
+        """The body of an anonymous function, and whether it passes on the number of requested outputs."""
+        if isinstance(node, _Index) and not node.brace and isinstance(node.target, _Name):
+            name = node.target.name
+            if name in scope.variables:
+                if any(isinstance(a, (_Colon, _Range, _End)) for a in node.args) or not self.holds_function(name, scope):
+                    return self.expression(node, scope), False
+                args = self.index_args(node, scope, scope.python(name), None)
+                return f"__mscript_call({', '.join([scope.python(name), *args])}, nargout=nargout)", True
+            kind, python = self.callee(scope, name)
+            declared = _signature_of(name) if kind == "catalog" else None
+            function = self.local_function(python) if kind == "local" else None
+            if name in _LANGUAGE_NARGOUT and kind == "language" or kind == "catalog" and declared is not None \
+                    and "nargout" in declared.parameters and not _is_graphics(name) \
+                    or function is not None and _takes_nargout(function):
+                return self.call(node.target, scope, name, node.args, _Requested(2)), True
+        return self.expression(node, scope), False
+
+    def holds_function(self, name, scope):
+        """Whether a variable is assigned a function handle in the surrounding code."""
+        return name in scope.handles
 
     def expr_Handle(self, node, scope, **_):
         if node.name in scope.variables:
@@ -1592,6 +1953,9 @@ class _Generator:
         kind, python = self.callee(scope, node.name)
         if kind is None:
             self.error(node, f"Unknown function {node.name!r}")
+        if kind == "method":
+            return f"(lambda __mscript_object, *__mscript_values: " \
+                   f"__mscript_method(__mscript_object, {node.name!r}, *__mscript_values))"
         if kind == "size":
             return "__mscript_size"
         if node.name in ("inf", "nan"):
@@ -1611,9 +1975,18 @@ class _Generator:
             sources = self.arguments(node.args, scope, as_str=False, ends=ends)
             return f"__mscript_Map({', '.join(sources)})"
         if isinstance(target_node, _Name) and target_node.name not in scope.variables:
-            if node.brace:
+            if scope.dynamic and self.callee(scope, target_node.name)[0] is None \
+                    and not (target_node.name in ("nargin", "nargout") and scope.function is not None):
+                pass
+            elif node.brace:
                 self.error(node, f"Unknown variable {target_node.name!r}; define it before using it")
-            return self.call(target_node, scope, target_node.name, node.args, 1, ends=ends)
+            else:
+                return self.call(target_node, scope, target_node.name, node.args, 1, ends=ends)
+        package = _package_function(target_node) if not node.brace else None
+        if package is not None and _root(target_node).name not in scope.variables:
+            return self.call(target_node, scope, package, node.args, 1, ends=ends)
+        if isinstance(target_node, _Field) and not node.brace:
+            return self.method(node, scope, ends)
         target = self.expression(target_node, scope, ends=ends)
         args = self.index_args(node, scope, target, ends)
         if node.brace:
@@ -1621,6 +1994,20 @@ class _Generator:
                 return f"*__mscript_braces({', '.join([target, *args])})"
             return f"__mscript_brace({', '.join([target, *args])})"
         return f"__mscript_index({', '.join([target, *args])})"
+
+    def method(self, node, scope, ends, nargout=1):
+        """``value.name(arguments)``: a method call, or an index into a field."""
+        field_node = node.target
+        owner = self.expression(field_node.target, scope, ends=ends)
+        name = repr(field_node.name) if field_node.dynamic is None \
+            else self.expression(field_node.dynamic, scope, ends=ends)
+        target = f"__mscript_field({owner}, {name})"
+        args = []
+        for position, arg in enumerate(node.args):
+            args.append(self.expression(arg, scope, ends=(target, position, len(node.args)),
+                                        listed=isinstance(arg, _Index) and arg.brace))
+        requested = [f"nargout={nargout}"] if nargout != 1 else []
+        return f"__mscript_method({', '.join([owner, name, *args, *requested])})"
 
     def expr_Field(self, node, scope, ends=None, listed=False, **_):
         if _is_package(node, scope, "containers", "Map"):
@@ -1644,6 +2031,8 @@ class _Generator:
         if kind is None:
             if name in ("nargin", "nargout") and scope.function is not None and not args:
                 return self.expr_Name(node, scope)
+            if name in ("nargin", "nargout") and len(args) == 1:
+                return f"__mscript_count_arguments({name!r}, {self.expression(args[0], scope)})"
             self.error(node, f"Unknown function {name!r}")
         if any(isinstance(a, _Colon) for a in args):
             self.error(node, f"':' is not a valid argument of {name!r}")
@@ -1665,6 +2054,12 @@ class _Generator:
             if nargout >= 2:
                 return f"__mscript_size({', '.join(sources)}, nargout={nargout})"
             return f"__mscript_size({', '.join(sources)})"
+        if kind == "method":
+            sources = self.arguments(args, scope, as_str=False, ends=ends)
+            if not sources:
+                self.error(node, f"{name!r} needs an object")
+            requested = [f"nargout={nargout}"] if nargout >= 2 else []
+            return f"__mscript_method({', '.join([sources[0], repr(name), *sources[1:], *requested])})"
         if kind == "language":
             sources = self.arguments(args, scope, as_str=name in ("set",), ends=ends)
             if name == "inputname":
@@ -1673,17 +2068,41 @@ class _Generator:
                 sources.insert(0, "__mscript_names")
             elif name == "exist":
                 sources.insert(0, "locals()")
+            elif name in ("narginchk", "nargoutchk"):
+                if scope.function is None:
+                    self.error(node, f"'{name}' is only valid in a function")
+                if name == "narginchk":
+                    scope.uses_nargin = True
+                    sources.insert(0, "nargin")
+                else:
+                    scope.uses_nargout = True
+                    sources.insert(0, "nargout")
+            elif name in ("eval", "load"):
+                sources.insert(0, str(nargout))
+            elif name in ("who", "whos"):
+                sources.insert(0, "locals()")
+            elif name == "mfilename":
+                sources.insert(0, "globals().get('__file__', '')")
+            elif name == "evalin":
+                sources.insert(0, str(nargout))
             elif name in ("display", "celldisp") and len(args) == 1:
                 label = args[0].name if isinstance(args[0], _Name) else "ans"
                 sources.append(repr(label))
             if name in _LANGUAGE_NARGOUT and nargout != 1:
                 sources.append(f"nargout={nargout}")
-            return f"{python}({', '.join(sources)})"
+            result = f"{python}({', '.join(sources)})"
+            if nargout >= 2 and name not in _LANGUAGE_NARGOUT and name not in ("eval", "evalin"):
+                return f"__mscript_outputs({result}, {nargout})"
+            return result
         # A command of the session.
         if name in _CONSTANT_CALLS and not args:
             return _CONSTANTS[name]
         graphics = _is_graphics(name)
-        if name in _CHAR_ALL:
+        if name == "colormap":
+            args = [_Str(a.line, a.col, _COLORMAP_NAMES.get(a.value, a.value), a.double) if isinstance(a, _Str) else a
+                    for a in args]
+        name = python if name in _ALIASES else name
+        if name in _CHAR_ALL or name in TEXT:
             sources = self.arguments(args, scope, as_str=False, ends=ends)
         elif name in _CHAR_FIRST:
             sources = self.arguments(args[:1], scope, as_str=False, ends=ends) \
@@ -1700,12 +2119,26 @@ class _Generator:
                 if k and k < len(positional) and positional[k].default is None and isinstance(a, _Matrix) \
                         and not a.cell and not any(a.rows):
                     sources[k] = "None"
-            sources, keywords = self.keyword_arguments(args, sources, declared, graphics)
-        if graphics and nargout == 1 and name not in ("gca", "gcf"):
+            sources, keywords = self.keyword_arguments(args, sources, declared, graphics, name)
+        counted = declared is not None and "nargout" in declared.parameters
+        if name in TEXT and not graphics:
+            return f"__mscript_text({', '.join([python, str(nargout), *sources, *keywords])})"
+        if name in ADAPTED and not graphics:
+            return f"__mscript_adapt({', '.join([python, str(nargout), *self.arguments(args, scope, as_str=False, ends=ends)])})"
+        if nargout >= 2 and not counted and name != "peaks" and declared is not None and any(
+                p.startswith("return_") for p in declared.parameters):
+            return f"__mscript_request({', '.join([python, str(nargout), *sources, *keywords])})"
+        if graphics and nargout == 1 and not counted:
             return f"__mscript_graphics({', '.join([python, *sources, *keywords])})"
+        if name == "peaks" and nargout >= 2:
+            keywords.append("return_grid=True")
+        if graphics and nargout >= 2 and (not counted or name in ("contour", "contourf", "contour3")):
+            return f"__mscript_graphics_call({', '.join([python, str(nargout), *sources, *keywords])})"
+        if not graphics and nargout == 0 and name in AUTOPLOTS:
+            return f"__mscript_autoplot({', '.join([repr(name), python, *sources, *keywords])})"
         if declared is not None and "nargout" in declared.parameters:
             if nargout >= 2 or declared.parameters["nargout"].default not in (1, None, Parameter.empty):
-                keywords.append(f"nargout={nargout}")
+                keywords.append(f"nargout={nargout if nargout or graphics else 1}")
             result = f"{python}({', '.join(sources + keywords)})"
         else:
             result = f"{python}({', '.join(sources + keywords)})"
@@ -1715,7 +2148,7 @@ class _Generator:
             result = f"__mscript_row({result})"
         return result
 
-    def keyword_arguments(self, args, sources, declared, graphics):
+    def keyword_arguments(self, args, sources, declared, graphics, declared_name=""):
         """Turn trailing ``'Name', value`` pairs into keyword arguments when the command takes them."""
         parameters = declared.parameters
         keyword_only = {n.lower(): n for n, p in parameters.items() if p.kind == Parameter.KEYWORD_ONLY}
@@ -1737,8 +2170,9 @@ class _Generator:
                 python = keyword_only[prefixed[0]]
             elif variadic and graphics and lowered in _PROPERTY_NAMES:
                 python = _PROPERTY_NAMES[lowered]
-            elif graphics and key.value[:1].isupper() and len(key.value) > 1:
-                # A property the figures do not support: leave it out and say so in a comment.
+            elif graphics and key.value[:1].isupper() and len(key.value) > 1 and (
+                    lowered in _PROPERTY_NAMES or variadic and declared_name != "legend"):
+                # A property this command does not support: leave it out and say so in a comment.
                 self.notes.append(key.value)
                 count -= 2
                 continue
@@ -1746,7 +2180,9 @@ class _Generator:
                 break
             value = sources[count - 1]
             default = parameters[python].default if python in parameters else None
-            if isinstance(default, bool) and value in ("0.0", "1.0"):
+            if graphics and lowered == "parent":
+                value = sources[count - 1]
+            elif isinstance(default, bool) and value in ("0.0", "1.0"):
                 value = str(value == "1.0")
             keywords.insert(0, f"{python}={value}")
             count -= 2
@@ -1829,14 +2265,24 @@ class _Generator:
             called = expression.target.name
             source = self.call(expression.target, scope, called, expression.args, 0)
         if called is not None:
-            if called in ("clear", "clearvars") and not getattr(expression, "args", None):
-                if scope.function is None:
-                    self.emit(node.line, depth, "__mscript_clear(globals())")
+            words = _symbol_words(node)
+            if words:
+                self.symbols(node, words, scope, depth, defined)
+                return
+            if called in ("clear", "clearvars") and all(
+                    isinstance(a, _Str) for a in getattr(expression, "args", ())):
+                self.clear(node, [a.value for a in getattr(expression, "args", ())], scope, depth)
                 return
             kind, python = self.callee(scope, called)
             function = self.local_function(python) if kind == "local" else None
-            if node.display and called not in _NO_ECHO and (kind == "catalog" or function is not None
-                                                             and function.outputs) and not _is_graphics(called):
+            valued = kind == "local" and function is not None and bool(function.outputs) or (
+                kind in ("catalog", "size") or kind == "language" and called in _LANGUAGE_ECHO) \
+                and called not in _NO_ECHO and not _is_graphics(called) and called not in AUTOPLOTS
+            if valued and self.uses_ans and scope.function is None:
+                scope.variables.add("ans")
+                defined.add("ans")
+                source = f"ans = {source}" + ("; __mscript_show('ans', ans)" if node.display else "")
+            elif valued and node.display:
                 source = f"__mscript_echo({source})"
             self.emit(node.line, depth, source)
             return
@@ -1849,6 +2295,43 @@ class _Generator:
             self.emit(node.line, depth, f"ans = {source}")
             scope.variables.add("ans")
             defined.add("ans")
+
+    def symbols(self, node, words, scope, depth, defined):
+        """``syms x y f(t) real``: one assignment per new variable."""
+        assumptions = [repr(word) for word in words if word in _ASSUMPTIONS]
+        created, parts = set(), []
+        for word in words:
+            if word in _ASSUMPTIONS:
+                continue
+            names = re.findall(r"[A-Za-z]\w*", word)
+            if not names:
+                self.error(node, f"'syms' needs variable names, not {word!r}")
+            plain = names[1:] if "(" in word else names
+            for name in plain:
+                if name not in created:
+                    parts.append(f"{scope.python(name)} = __mscript_symbol({', '.join([repr(name), *assumptions])})")
+                    created.add(name)
+            if "(" in word:
+                parts.append(f"{scope.python(names[0])} = __mscript_symfun({', '.join(map(repr, names))})")
+                created.add(names[0])
+        defined.update(created)
+        self.emit(node.line, depth, "; ".join(parts))
+
+    def clear(self, node, words, scope, depth):
+        words = [w for w in words if w not in ("all", "variables", "-all", "global", "-global", "-v", "-vars")] \
+            if words else words
+        kept = words[words.index("-except") + 1:] if "-except" in words else []
+        names = words[:words.index("-except")] if "-except" in words else words
+        if node_words_only(names):
+            return
+        if scope.function is not None:
+            if names:
+                self.emit(node.line, depth, f"__mscript_clear_local({', '.join(map(repr, names))})")
+            return
+        sources = ["globals()", *map(repr, names)]
+        if kept:
+            sources.append(f"keep=({', '.join(map(repr, kept))},)")
+        self.emit(node.line, depth, f"__mscript_clear({', '.join(sources)})")
 
     def needs_copy(self, target, value, scope):
         root = _root(target)
@@ -1864,7 +2347,42 @@ class _Generator:
             return False
         return root.name in scope.mutated
 
+    def spread(self, node, scope, depth, defined):
+        """``[s.a] = f(...)`` and ``[c{1:3}] = f(...)``: as many outputs as elements on the left."""
+        target, value = node.targets[0], node.value
+        root, steps = self.path(target, scope)
+        if not isinstance(root, _Name) or len(steps) > 2 or any(
+                isinstance(s, _Field) and s.dynamic is not None for s in steps):
+            return False
+        if isinstance(value, _Index) and value.brace or isinstance(value, _Field):
+            source = f"lambda __mscript_count: [{self.expression(value, scope, listed=True)}]"
+        elif isinstance(value, _Index) and isinstance(value.target, _Name) \
+                and value.target.name not in scope.variables:
+            handle = self.expression(_Handle(value.line, value.col, value.target.name), scope)
+            args = self.arguments(value.args, scope, as_str=False, ends=None)
+            source = f"lambda __mscript_count: __mscript_call({', '.join([handle, *args])}, nargout=__mscript_count)"
+        else:
+            return False
+        name = scope.python(root.name)
+        current = name if root.name in defined else f"locals().get({name!r})"
+        path = []
+        for step in steps:
+            if isinstance(step, _Field):
+                path.append(repr(step.name))
+            else:
+                args = ", ".join(self.expression(arg, scope, ends=(current, k, len(step.args)))
+                                 for k, arg in enumerate(step.args))
+                path.append(f"[{args}]" if step.brace else f"({args},)")
+        defined.add(root.name)
+        result = f"{name} = __mscript_spread({current}, {source}, {', '.join(path)})"
+        if node.display:
+            result += f"; __mscript_show({root.name!r}, {name})"
+        self.emit(node.line, depth, result)
+        return True
+
     def stmt_Assign(self, node, scope, depth, defined):
+        if getattr(node, "spread", False) and self.spread(node, scope, depth, defined):
+            return
         if len(node.targets) == 1:
             target = node.targets[0]
             if isinstance(node.value, _Matrix) and not node.value.rows and not node.value.cell \
@@ -1888,6 +2406,11 @@ class _Generator:
             value = self.call(value_node.target, scope, value_node.target.name, value_node.args, count)
         elif isinstance(value_node, _Name) and value_node.name not in scope.variables:
             value = self.call(value_node, scope, value_node.name, [], count)
+        elif isinstance(value_node, _Index) and not value_node.brace and _package_function(value_node.target) \
+                and _root(value_node).name not in scope.variables:
+            value = self.call(value_node.target, scope, _package_function(value_node.target), value_node.args, count)
+        elif isinstance(value_node, _Index) and not value_node.brace and isinstance(value_node.target, _Field):
+            value = self.method(value_node, scope, None, count)
         elif isinstance(value_node, _Index) and not value_node.brace:
             target = self.expression(value_node.target, scope)
             args = self.index_args(value_node, scope, target, None)
@@ -1932,11 +2455,13 @@ class _Generator:
     def stmt_Command(self, node, scope, depth, defined):
         name, words = node.name, list(node.words)
         if name in ("clear", "clearvars"):
-            if scope.function is not None:
-                return
-            if not words or words[0] in ("all", "variables", "-all", "global"):
-                self.emit(node.line, depth, "__mscript_clear(globals())")
-                return
+            self.clear(node, words, scope, depth)
+            return
+        if name == "syms":
+            self.symbols(node, words, scope, depth, defined)
+            return
+        if name == "colormap":
+            words = [_COLORMAP_NAMES.get(word, word) for word in words]
         kind, python = self.callee(scope, name)
         if kind is None:
             self.error(node, f"Unknown function {name!r}")
@@ -1944,6 +2469,10 @@ class _Generator:
             sources = [f"char({word!r})" for word in words]
         else:
             sources = [repr(word) for word in words]
+        if name in ("load", "eval"):
+            sources.insert(0, "0")
+        elif name in ("who", "whos"):
+            sources.insert(0, "locals()")
         self.emit(node.line, depth, f"{python}({', '.join(sources)})")
 
     def stmt_If(self, node, scope, depth, defined):
@@ -2008,6 +2537,8 @@ class _Generator:
         else:
             self.emit(node.catch_line or node.end_line, depth, "except Exception:", "header")
         inner = set(defined) | ({node.identifier} if node.identifier else set())
+        if self.notes_errors:
+            self.emit(node.catch_line or node.end_line, depth + 1, "__mscript_caught()")
         self.block(node.handler, scope, depth + 1, inner, node.end_line)
 
     def stmt_Simple(self, node, scope, depth, defined):
@@ -2015,14 +2546,18 @@ class _Generator:
             self.emit(node.line, depth, node.keyword)
             return
         if scope.function is None:
-            self.error(node, "'return' in a script is outside the supported .m subset")
+            self.emit(node.line, depth, "__mscript_quit()")
+            return
         self.emit(node.line, depth, self.return_statement(scope))
 
     def stmt_Declare(self, node, scope, depth, defined):
         if node.keyword == "global":
-            if scope.function is None:
-                return
             names = [scope.python(n) for n in node.names]
+            if scope.function is None:
+                self.emit(node.line, depth, "; ".join(
+                    f"{n} = __mscript_stored(globals(), {n!r})" for n in names))
+                defined.update(node.names)
+                return
             parts = ["global " + ", ".join(names)]
             parts += [f"{n} = __mscript_stored(globals(), {n!r})" for n in names]
             self.emit(node.line, depth, "; ".join(parts))
@@ -2056,7 +2591,7 @@ class _Generator:
 
     def function(self, node, unit, python, depth=0):
         scope = _Scope(self, unit, node)
-        scope.uses_nargin = any(_mentions(s, "nargin") for s in node.body)
+        scope.uses_nargin = any(_mentions(s, "nargin") or _mentions(s, "narginchk") for s in node.body)
         scope.uses_nargout = any(_mentions(s, "nargout") for s in node.body)
         defaults = scope.uses_nargin or any(_mentions(s, "exist") for s in node.body) or python in self.short_calls
         params = []
@@ -2175,7 +2710,7 @@ def _dotted(node):
 
 def _takes_nargout(function):
     return len(function.outputs) > 1 or "varargout" in function.outputs or any(
-        _mentions(s, "nargout") for s in function.body)
+        _mentions(s, "nargout") or _mentions(s, "nargoutchk") for s in function.body)
 
 
 def _uses_inputname(function):
@@ -2211,10 +2746,10 @@ def _assigned_top(statements):
 
 # ======================================================================= translation
 
-_SUPPORTED_FUNCTIONS = frozenset(_LANGUAGE) | _CONSTANT_CALLS | {"size"}
+_SUPPORTED_FUNCTIONS = frozenset(_LANGUAGE) | _METHODS | _CONSTANT_CALLS | {"size"}
 # Session commands that exist only as methods of a running session (see Session.commands).
 _SESSION_COMMANDS = frozenset("""
-    clear cd pwd addpath rmpath path genpath which save load savemat loadmat help syms
+    clear cd pwd addpath rmpath path genpath which save load savemat loadmat help syms who whos
 """.split())
 
 
@@ -2274,11 +2809,17 @@ def _unit_uses(unit):
     found = []
     if unit.statements:
         variables, _ = _assigned(unit.statements)
-        _uses(unit.statements, variables, found)
+        _uses(unit.statements, variables | unit.known, found)
+        if _is_dynamic(unit.statements):
+            found = [(n, line, column, called is True) for n, line, column, called in found]
     for function in _all_functions(unit.functions):
         names, _ = _assigned(function.body)
         variables = names | {p for p in function.params} | set(function.outputs) | {"nargin", "nargout"}
-        _uses(function.body, variables, found)
+        inner = []
+        _uses(function.body, variables, inner)
+        if _is_dynamic(function.body):
+            inner = [(n, line, column, called is True) for n, line, column, called in inner]
+        found += inner
     return found
 
 
@@ -2299,22 +2840,58 @@ def file_resolver(path):
     return resolve
 
 
-def translate(source: str, filename: str = "<m-script>", available=None, resolve=None) -> str:
+def _inline_scripts(unit, resolve, available, seen):
+    """Insert script files that a statement names, such as ``settings;`` or ``run('settings.m')``."""
+    def change(statement, variables):
+        name = None
+        if isinstance(statement, _ExprStmt) and isinstance(statement.expr, _Name):
+            name = statement.expr.name
+        elif isinstance(statement, _Command) and statement.name == "run" and len(statement.words) == 1:
+            name = statement.words[0]
+        elif isinstance(statement, _ExprStmt) and isinstance(statement.expr, _Index) \
+                and isinstance(statement.expr.target, _Name) and statement.expr.target.name == "run" \
+                and len(statement.expr.args) == 1 and isinstance(statement.expr.args[0], _Str):
+            name = statement.expr.args[0].value
+        if name is None or name in variables or name in unit.names:
+            return None
+        name = name.removesuffix(".m")
+        found = resolve(name)
+        if found is None:
+            return None
+        if name in seen:
+            raise MScriptImportError(unit.filename, statement.line, statement.col, f"Script {name!r} runs itself")
+        other, _, _ = _parse(found[1], found[0])
+        if not other.statements or other.functions:
+            return None
+        _inline_scripts(other, resolve, available, seen | {name})
+        return _relocate(other.statements, statement.line)
+
+    variables, _ = _assigned(unit.statements)
+    unit.statements = _rewrite(unit.statements, lambda s: change(s, variables | unit.known))
+    for function in _all_functions(unit.functions):
+        names, _ = _assigned(function.body)
+        names |= set(function.params) | set(function.outputs)
+        function.body = _rewrite(function.body, lambda s: change(s, names))
+
+
+def translate(source: str, filename: str = "<m-script>", available=None, resolve=None, known=()) -> str:
     """Convert an .m script or function file to Python for a PyCalcura Studio session.
 
     ``available`` is the collection of command names of the target session; by default the commands
     of a new session. ``resolve(name)`` may return ``(filename, source)`` of an .m function file that
     the script calls (for example a file in the same folder); such files are translated too. Before
     any code is generated, every function call is checked, and all missing functions are listed in
-    one diagnostic.
+    one diagnostic. ``known`` names variables that exist before the script runs.
     """
     if not isinstance(source, str):
         raise TypeError(".m source must be text")
     if available is None:
         available = _default_available()
     available = frozenset(available)
-    unit, comments, total = _parse(source, filename)
+    unit, comments, total = _parse(source, filename, frozenset(known))
     _name_unit(unit, None)
+    if resolve is not None:
+        _inline_scripts(unit, resolve, available, frozenset())
     units = [unit]
     taken = {python for python in unit.names.values()}
 
@@ -2340,9 +2917,9 @@ def translate(source: str, filename: str = "<m-script>", available=None, resolve
                         resolved[name] = other
                         queue.append(other)
                         continue
-            if name in _SUPPORTED_FUNCTIONS or name in available and name not in _UNTRANSLATABLE:
+            if name in _SUPPORTED_FUNCTIONS or _ALIASES.get(name) in available or name in available and name not in _UNTRANSLATABLE:
                 continue
-            if name in ("i", "j") or (name in ("nargin", "nargout") and current is not unit):
+            if name in ("i", "j", "nargin", "nargout") :
                 continue
             if not called and name not in available:
                 continue  # left to the "Unknown variable" diagnostic
@@ -2360,7 +2937,6 @@ def translate(source: str, filename: str = "<m-script>", available=None, resolve
         raise MScriptFunctionError(first["first"][0], first["first"][1], first["first"][2], functions)
 
     generator = _Generator(units, filename, available, comments)
-    generator.short_calls = set()
     for each in units:
         for function in _all_functions(each.functions):
             generator.functions[each.names[function.name]] = function
@@ -2530,7 +3106,7 @@ def _short_call_nodes(node, unit, counts, found):
 
 def translate_expression(source):
     """Translate one .m expression (used by ``str2func`` at run time)."""
-    unit, _, _ = _parse(f"__mscript_expression = {source};", "<expression>")
+    unit, _, _ = _parse(f"mscriptExpression = {source};", "<expression>")
     generator = _Generator([unit], "<expression>", _default_available(), {})
     generator.current_unit = unit
     generator.short_calls = set()
@@ -2541,8 +3117,10 @@ def translate_expression(source):
 
 # ======================================================================= runtime aliases
 
-def runtime_functions(plots):
+def runtime_functions(plots, session=None):
     """Return the reserved aliases used by generated code in a PyCalcura Studio session."""
+    from . import mscript_graphics_m41 as graphics
+    from . import mscript_language_m41 as language
     from . import mscript_runtime as runtime
     from .text_chars_m26 import char
 
@@ -2568,6 +3146,14 @@ def runtime_functions(plots):
         "keys": runtime.keys, "values": runtime.values, "isKey": runtime.isKey, "remove": runtime.remove,
         "timeit": runtime.timeit, "celldisp": runtime.celldisp, "lastwarn": runtime.lastwarn,
         "exist": runtime.exist, "display": runtime.display, "disp": runtime.disp, "row": runtime.row,
+        "narginchk": runtime.narginchk, "nargoutchk": runtime.nargoutchk,
     }
-    names.update(runtime.graphics_functions(plots))
+    from . import mscript_calls_m41 as calls, mscript_text_m41 as text_commands
+
+    names.update(adapt=calls.adapt, request=calls.request, text=text_commands.apply, spread=runtime.spread,
+                 feval=runtime.feval)
+    names.update(plus=runtime.plus)
+    names.update(symbolic=runtime.symbolic_arithmetic, method=runtime.method, children=lambda handle: runtime.field(handle, "Children"))
+    names.update(language.language_functions(session))
+    names.update(graphics.graphics_functions(plots))
     return {f"__mscript_{name}": function for name, function in names.items()}
