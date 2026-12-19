@@ -286,7 +286,7 @@ def version(*, nargout=1):
     try:
         number = package_version("pycalcura-studio")
     except PackageNotFoundError:
-        number = "0.1.0"
+        number = "0.1.1"
     return _outputs(nargout, char(number), char(""))
 
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pycalcura-studio"
-version = "0.1.0"
+version = "0.1.1"
 description = "A native scientific desktop environment with a shared Python runtime"
 requires-python = ">=3.13,<3.14"
 license = "BSD-3-Clause"
